@@ -242,6 +242,8 @@ static bool search_entry(SafirDict *dict, const char *term, uint16_t pos_filter,
     return ctx.found;
 }
 
+static void strip_related_tail(char *s);
+
 static bool fill_lookup_result(SafirDict *dict, const SafirDiskIndexEntry *entry, const char *rule_trace,
                                uint16_t matched_chars, uint16_t matched_bytes, SafirLookupResult *out) {
     if (!ensure_block_cached(dict, entry->block_id)) return false;
@@ -268,6 +270,7 @@ static bool fill_lookup_result(SafirDict *dict, const SafirDiskIndexEntry *entry
         if (n > 0 && ((unsigned char)out->glossary[n - 1]) >= 0xC0) n--;
         out->glossary[n] = '\0';
     }
+    strip_related_tail(out->glossary);
 
     if (rule_trace && rule_trace[0] != '\0') {
         strncpy(out->deinflect_rule, rule_trace, sizeof(out->deinflect_rule) - 1);
@@ -513,6 +516,7 @@ static void visit_collect(void *ctx, const SafirDiskIndexEntry *e) {
     m->gloss_len = e->gloss_len;
     m->pos_mask = e->pos_mask;
     m->freq_rank = e->freq_rank;
+    m->pitch_mask = e->pitch_mask;
     m->matched_chars = c->matched_chars;
     m->matched_bytes = c->matched_bytes;
     m->steps = c->cand->steps;
@@ -609,6 +613,64 @@ size_t safir_dict_lookup_all(SafirDict *dict, const SafirTextLine *line, uint16_
     return n;
 }
 
+/* Kotonohate glossaries end with a "related words" list (Yomitan hyperlinks) flattened as
+ * "; word1 word2 ...". Safir has no link navigation, so strip that trailing list when it
+ * clearly follows a finished sentence/definition. */
+static void strip_related_tail(char *s) {
+    if (!s || !*s) return;
+    char *last = NULL;
+    for (char *p = strstr(s, "; "); p; p = strstr(p + 2, "; ")) last = p;
+    if (!last || last == s) return;
+    char *tail = last + 2;
+    if (!*tail) return;
+    /* Prefix must end with sentence-ish punctuation. */
+    char *e = last - 1;
+    while (e >= s && (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n')) e--;
+    if (e < s) return;
+    const unsigned char c = (unsigned char)*e;
+    bool punct = (c == '.' || c == '!' || c == '?' || c == '"' || c == ')' || c == ']');
+    if (!punct && e >= s + 2) {
+        const unsigned char b0 = (unsigned char)e[-2], b1 = (unsigned char)e[-1], b2 = (unsigned char)e[0];
+        if (b0 == 0xE3 && b1 == 0x80 && b2 == 0x82) punct = true; /* 。 */
+        if (b0 == 0xE3 && b1 == 0x80 && b2 == 0x8D) punct = true; /* 」 */
+        if (b0 == 0xEF && b1 == 0xBC && b2 == 0x89) punct = true; /* ） */
+        if (b0 == 0xEF && b1 == 0xBC && b2 == 0x81) punct = true; /* ！ */
+        if (b0 == 0xEF && b1 == 0xBC && b2 == 0x9F) punct = true; /* ？ */
+        if (b0 == 0xE2 && b1 == 0x80 && b2 == 0x9D) punct = true; /* ” */
+    }
+    if (!punct) return;
+    /* Tail must look like a short related-word list: no sentence/gloss punctuation. */
+    size_t tlen = strlen(tail);
+    if (tlen == 0 || tlen > 240) return;
+    int words = 0;
+    bool in_word = false;
+    for (const unsigned char *p = (const unsigned char *)tail; *p; ) {
+        unsigned char ch = *p;
+        if (ch == ' ' || ch == '\t') { in_word = false; p++; continue; }
+        if (ch == 0xE3 && p[1] == 0x80 && p[2] == 0x80) { in_word = false; p += 3; continue; } /* ideographic space */
+        if (ch == '.' || ch == ',' || ch == '(' || ch == ')' || ch == '"' || ch == ':' ||
+            ch == ';' || ch == '?' || ch == '!' || ch == '[' || ch == ']' || ch == '<' || ch == '>') return;
+        if (ch == 0xE3 && p[1] == 0x80) {
+            unsigned char b2 = p[2];
+            if (b2 == 0x81 || b2 == 0x82 || b2 == 0x8C || b2 == 0x8D || b2 == 0x8E || b2 == 0x8F || b2 == 0x90 || b2 == 0x91) return; /* 、。 「 」 【 】 《 》 */
+        }
+        if (ch == 0xEF && p[1] == 0xBC) {
+            unsigned char b2 = p[2];
+            if (b2 == 0x88 || b2 == 0x89 || b2 == 0x8C || b2 == 0x8E || b2 == 0x9A || b2 == 0x9B || b2 == 0x81 || b2 == 0x9F) return; /* （），．：；！？ */
+        }
+        if (!in_word) { words++; in_word = true; }
+        if (ch < 0x80) p++;
+        else if ((ch & 0xE0) == 0xC0) p += 2;
+        else if ((ch & 0xF0) == 0xE0) p += 3;
+        else if ((ch & 0xF8) == 0xF0) p += 4;
+        else { p++; }
+    }
+    if (words < 1 || words > 12) return;
+    /* trim trailing space before separator */
+    while (last > s && (last[-1] == ' ' || last[-1] == '\t')) last--;
+    *last = '\0';
+}
+
 static void copy_utf8_cap(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0) return;
     size_t n = strlen(src);
@@ -630,6 +692,7 @@ bool safir_dict_read_entry(SafirDict *dict, const SafirDictMatch *m, char *headw
     copy_utf8_cap(headword, headword_cap, hw);
     copy_utf8_cap(reading, reading_cap, rd);
     copy_utf8_cap(glossary, glossary_cap, gl);
+    strip_related_tail(glossary);
     return true;
 }
 

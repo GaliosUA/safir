@@ -213,6 +213,17 @@ typedef struct SafirVocrContext {
     uint8_t *ext;              /* caller's model memory (safir_ocr_vocr_set_model_memory), or NULL */
     size_t ext_cap, ext_used;
     struct LineBatch *batch;   /* lines waiting for the head (during a scan) */
+    /* Vertical (tategaki) engine: a second backend+context holding the VOCR6_V blob,
+     * loaded optionally next to this (horizontal) model. Its pool allocations append
+     * after this model's, outside the span safir_ocr_vocr_lend_weights hands out.
+     * NULL vert: tate columns take the splice path. Only the main context's vert
+     * fields are used; the vertical context's own stay clear. */
+    SafirOcrBackend *vert_backend;
+    struct SafirVocrContext *vert;
+    bool vert_enabled;         /* use the vertical engine when loaded (tate scans only) */
+    int vert_selftest;         /* vertical engine smoke result (-1 not run) */
+    bool is_vertical;          /* this context is the vertical engine */
+    vocr_ctx *vcv;             /* vertical engine's vocr_ctx for the running scan (scratch arena) */
 } SafirVocrContext;
 
 /* Arithmetic and tiling for the real engine: int8 weights with exact int32 sums,
@@ -230,6 +241,17 @@ static void real_engine_opts(vocr_opts *o) {
  * merging the background art into one block. */
 static int s_line_finder = VOCR_LINES_TEXTBOX;
 
+/* Text direction scans expect (safir_ocr_vocr_set_text_direction). Tate: vertical
+ * columns are read top-to-bottom and ordered right to left; every finder, band
+ * planner and recognizer branch below transposes its along-line axis. */
+static int s_text_direction = SAFIR_TEXT_YOKO;
+
+void safir_ocr_vocr_set_text_direction(int direction) {
+    s_text_direction = direction == SAFIR_TEXT_TATE ? SAFIR_TEXT_TATE : SAFIR_TEXT_YOKO;
+}
+int safir_ocr_vocr_text_direction(void) { return s_text_direction; }
+static bool text_is_tate(void) { return s_text_direction == SAFIR_TEXT_TATE; }
+
 /* ---- textspot8 line spotter (libs/vocr/vocr_textspot6.c) ---------------- */
 /* vita-vn-ocr's learned dialogue-line spotter (52 KB int8, docs/textspot8.md upstream), used in place of the
  * classic finder wherever lines are found; the classic finder stays as the fallback (no spotter loaded, no
@@ -237,6 +259,7 @@ static int s_line_finder = VOCR_LINES_TEXTBOX;
  * training crops are, like the classic finder's. The blob lives in POOL_OCR_WEIGHTS, so creating a backend
  * (which follows every pool reset) forgets it. */
 static bool s_scan_debug = false; /* host diagnostics (safir_scan_set_debug) */
+static SafirVocrContext *s_vert_ctx = NULL; /* main ctx with a loaded vertical engine (find_lines rotation) */
 static vocr_textspot6 s_spot;
 static bool s_spot_ok = false;
 static bool s_spot_enabled = true;
@@ -267,7 +290,8 @@ bool safir_ocr_vocr_load_spotter(const char *path) {
     return ok;
 }
 
-/* Lines of li, top to bottom. scale_flag: VOCR_TEXTSPOT6_SCALE1 for an image at half the screen's resolution,
+/* Lines of li, top to bottom (tate: columns, right to left). scale_flag:
+ * VOCR_TEXTSPOT6_SCALE1 for an image at half the screen's resolution,
  * VOCR_TEXTSPOT6_SCALE2 for one at full resolution (the spotter then sees text at the scale it was trained on:
  * a console frame halved). The arena comes from POOL_OCR_SCRATCH and is released before returning. */
 static int find_lines(const VocrLinesImage *li, unsigned scale_flag, VocrLineSet *out) {
@@ -275,30 +299,82 @@ static int find_lines(const VocrLinesImage *li, unsigned scale_flag, VocrLineSet
     memset(out, 0, sizeof(*out));
     const size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
     if (s_spot_ok && s_spot_enabled) {
-        const size_t need = vocr_textspot6_arena_bytes_flags(&s_spot, li->width, li->height, scale_flag);
+        /* Tate with a vertical engine loaded: the spotter fragments tall columns at
+         * half resolution (its vertical boxes come back as short pieces), so rotate
+         * the frame 90 degrees counter-clockwise first -- columns become the horizontal
+         * lines it reads reliably -- and rotate the boxes back below. Same orientation
+         * rotate_column() uses for the recognizer. Rotated rows top-to-bottom are the
+         * original columns right-to-left, which the sort below already expects. */
+        const bool use_rot = text_is_tate() && li->bpp == VOCR_LINES_GREY && s_vert_ctx && s_vert_ctx->vert_enabled &&
+                             s_vert_ctx->vert && s_vert_ctx->vert->real;
+        VocrLinesImage sli = *li;
+        uint8_t *rot = NULL;
+        /* The rotated frame lives in POOL_OCR_WEIGHTS, not the scratch pool: at full-frame
+         * half resolution it is 230 KB, and the spotter arena needs most of the 320 KB
+         * scratch pool beside it -- starving the arena silently disables the spotter and
+         * drops tate scans onto the classic finder over the whole scene. The weights
+         * block carries reserved room for this buffer after the models (the overlay sizes
+         * it when a vertical file is present); the mark/rewind pair keeps it transient. */
+        const size_t wmark = safir_pool_used(POOL_OCR_WEIGHTS);
+        if (use_rot) {
+            rot = (uint8_t *)safir_alloc(POOL_OCR_WEIGHTS, (size_t)li->width * li->height);
+            if (rot) {
+                for (unsigned y = 0; y < li->height; ++y) {
+                    const uint8_t *srow = li->pixels + (size_t)y * li->stride;
+                    for (unsigned x = 0; x < li->width; ++x)
+                        rot[(size_t)(li->width - 1 - x) * li->height + y] = srow[x];
+                }
+                sli.pixels = rot;
+                sli.width = li->height;
+                sli.height = li->width;
+                sli.stride = li->height;
+            }
+        }
+        const size_t need = vocr_textspot6_arena_bytes_flags(&s_spot, sli.width, sli.height, scale_flag);
         void *ar = need ? safir_alloc(POOL_OCR_SCRATCH, need) : NULL;
         if (s_scan_debug)
-            fprintf(stderr, "  spotter %ux%u scale%u: arena %zu B, scratch free %zu B%s\n", li->width, li->height,
+            fprintf(stderr, "  spotter %ux%u scale%u: arena %zu B, scratch free %zu B%s\n", sli.width, sli.height,
                     scale_flag == VOCR_TEXTSPOT6_SCALE2 ? 2u : 1u, need,
                     safir_pool_capacity(POOL_OCR_SCRATCH) - mark, ar ? "" : " (no room: classic finder)");
         if (ar) {
-            int rc = vocr_textspot6_find(&s_spot, li, scale_flag, ar, need, &ts);
+            int rc = vocr_textspot6_find(&s_spot, &sli, scale_flag, ar, need, &ts);
             safir_pool_rewind(POOL_OCR_SCRATCH, mark);
+            safir_pool_rewind(POOL_OCR_WEIGHTS, wmark); /* the rotated frame is dead once the boxes are out */
             if (s_scan_debug) fprintf(stderr, "  spotter rc=%d boxes=%u\n", rc, ts.count);
             if (rc == VOCR_LINES_OK) {
                 for (unsigned i = 0; i < ts.count && out->count < VOCR_LINES_MAX; ++i) {
                     const VocrTextspot6Box *b = &ts.boxes[i];
-                    if (b->vertical) continue; /* vertical columns: the recognizer reads lines only */
+                    /* The spotter finds both orientations; the current text direction
+                     * picks which ones this scan reads (a tate game may still show
+                     * horizontal UI text, and vice versa: the toggle decides). On a
+                     * rotated frame every box is a (rotated) line, already in tate
+                     * reading order once mapped back. */
+                    if (!rot && (text_is_tate() ? !b->vertical : b->vertical)) continue;
                     VocrLine *L = &out->lines[out->count++];
-                    L->x = b->x;
-                    L->y = b->y;
-                    L->w = b->w;
-                    L->h = b->h;
+                    if (rot) { /* (x',y',w',h') in the rotated frame -> original axes */
+                        L->x = (uint16_t)(li->width - (b->y + b->h));
+                        L->y = b->x;
+                        L->w = b->h;
+                        L->h = b->w;
+                    } else {
+                        L->x = b->x;
+                        L->y = b->y;
+                        L->w = b->w;
+                        L->h = b->h;
+                    }
                     L->dark = b->dark;
                 }
                 out->truncated = ts.truncated;
-                for (unsigned i = 1; i < out->count; ++i) /* top to bottom, as the classic finder returns them */
-                    for (unsigned j = i; j > 0 && out->lines[j].y < out->lines[j - 1].y; --j) {
+                /* Reading order: lines top to bottom; tate columns right to left
+                 * (right edge descending, then top edge), as the classic finder
+                 * returns its lines top to bottom. */
+                for (unsigned i = 1; i < out->count; ++i)
+                    for (unsigned j = i; j > 0; --j) {
+                        const VocrLine *a = &out->lines[j - 1], *b = &out->lines[j];
+                        const bool swap = text_is_tate()
+                            ? ((a->x + a->w < b->x + b->w) || (a->x + a->w == b->x + b->w && a->y > b->y))
+                            : (b->y < a->y);
+                        if (!swap) break;
                         VocrLine t = out->lines[j];
                         out->lines[j] = out->lines[j - 1];
                         out->lines[j - 1] = t;
@@ -309,8 +385,47 @@ static int find_lines(const VocrLinesImage *li, unsigned scale_flag, VocrLineSet
                 }
             }
         }
+        safir_pool_rewind(POOL_OCR_WEIGHTS, wmark); /* no-room path: rot was never consumed */
         s_spot_fallbacks++;
         memset(out, 0, sizeof(*out));
+    }
+    if (text_is_tate() && li->bpp == VOCR_LINES_GREY && li->width > 0 && li->height > 0) {
+        /* The classic finder is horizontal-only: transpose the image (columns become
+         * lines), find there, and transpose the boxes back. The finder works on
+         * ink projections, so the sideways glyphs do not matter, only geometry does. */
+        const unsigned tw = li->height, th = li->width;
+        uint8_t *tp = (uint8_t *)safir_alloc(POOL_OCR_SCRATCH, (size_t)tw * th);
+        if (tp) {
+            for (unsigned y = 0; y < li->height; ++y)
+                for (unsigned x = 0; x < li->width; ++x)
+                    tp[(size_t)x * tw + y] = li->pixels[(size_t)y * li->stride + x];
+            VocrLinesImage tli = { tp, tw, th, tw, VOCR_LINES_GREY };
+            const size_t need2 = vocr_lines_arena_bytes(tw, th);
+            void *ar2 = safir_alloc(POOL_OCR_SCRATCH, need2);
+            if (!ar2) {
+                safir_pool_rewind(POOL_OCR_SCRATCH, mark);
+                return VOCR_LINES_E_ARG;
+            }
+            const int rc = vocr_find_lines(&tli, s_line_finder, ar2, need2, out);
+            safir_pool_rewind(POOL_OCR_SCRATCH, mark);
+            if (rc != VOCR_LINES_OK) return rc;
+            for (unsigned i = 0; i < out->count; ++i) { /* (x_t, y_t, w_t, h_t) -> (y_t, x_t, h_t, w_t) */
+                VocrLine t = out->lines[i];
+                out->lines[i].x = t.y;
+                out->lines[i].y = t.x;
+                out->lines[i].w = t.h;
+                out->lines[i].h = t.w;
+            }
+            /* Transposed top-to-bottom is original left-to-right; reading order is
+             * right to left, so reverse. */
+            for (unsigned i = 0; i < out->count / 2; ++i) {
+                VocrLine t = out->lines[i];
+                out->lines[i] = out->lines[out->count - 1 - i];
+                out->lines[out->count - 1 - i] = t;
+            }
+            return VOCR_LINES_OK;
+        }
+        /* No room to transpose: fall through to the horizontal finder below. */
     }
     const size_t need = vocr_lines_arena_bytes(li->width, li->height);
     void *ar = safir_alloc(POOL_OCR_SCRATCH, need);
@@ -529,7 +644,11 @@ static int run_selftest(SafirVocrContext *ctx) {
         if (real_recognize_line(ctx, &vc, s_safir_ocr_selftest_pixels, SAFIR_OCR_SELFTEST_W,
                                 SAFIR_OCR_SELFTEST_H_PX, SAFIR_OCR_SELFTEST_W, 0,
                                 text, sizeof(text), best, &frames, &rw, &conf)) {
-            pass = (strcmp(text, s_safir_ocr_selftest_text) == 0);
+            /* The embedded line is horizontal: a vertical model would misread it by
+             * design, so for it the test is a smoke test (the network ran end to end,
+             * which catches the same miscompiled-kernel failures) without a text
+             * comparison or a false FAIL in the status line. */
+            pass = ctx->is_vertical ? (frames > 0) : (strcmp(text, s_safir_ocr_selftest_text) == 0);
         }
     }
     safir_pool_rewind(POOL_OCR_SCRATCH, mark);
@@ -555,8 +674,10 @@ static bool real_engine_load(SafirVocrContext *ctx, const void *blob, size_t byt
     ctx->model.initialized = true;
     if (ctx->cache) ctx->cache->valid = false;
     ctx->selftest = run_selftest(ctx);
-    s_last_load_real = true;
-    s_last_selftest = ctx->selftest;
+    if (!ctx->is_vertical) { /* the status line's self-test is the horizontal model's */
+        s_last_load_real = true;
+        s_last_selftest = ctx->selftest;
+    }
     OCR_ERR("ok: VOCR %u classes, h=%u, arena %zu B, %s, self-test %s",
             ctx->vm.n_classes, ctx->vm.height, need, ctx->split ? "head streamed" : "head in RAM",
             ctx->selftest ? "PASS" : "FAIL");
@@ -663,6 +784,16 @@ bool safir_ocr_vocr_load_binary(SafirOcrBackend *backend, const void *data, size
     return true;
 }
 
+/* The overlay writes the caps:sc screenshot JPEG into the lent model memory, and caps:sc
+ * expects the official 0x80000 buffer: a streamed Small model spans only ~416 KB, which
+ * the service refuses (2206-0820 on device, both layer stacks). Pad the lend span to
+ * 512 KB with room right after the queue (callers size the block for at least this). */
+#define SAFIR_MIN_LEND_BYTES (512u * 1024u)
+static size_t lend_span_padded(SafirVocrContext *ctx, size_t span) {
+    if (span >= SAFIR_MIN_LEND_BYTES) return span;
+    return model_alloc(ctx, SAFIR_MIN_LEND_BYTES - span) ? (size_t)SAFIR_MIN_LEND_BYTES : span;
+}
+
 bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath) {
     if (!backend || !backend->userdata || !filepath) { OCR_ERR("bad argument"); return false; }
 
@@ -717,7 +848,7 @@ bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath) {
             sctx->queue_frames = STREAM_QUEUE_FRAMES;
             sctx->blob = sb;
             sctx->blob_bytes = body;
-            sctx->lend_bytes = (size_t)(qu + qb - sb);
+            sctx->lend_bytes = lend_span_padded(sctx, (size_t)(qu + qb - sb));
             sctx->lent = false;
             snprintf(sctx->blob_path, sizeof(sctx->blob_path), "%s", filepath);
             if (real_engine_load(sctx, sb, body)) return true;
@@ -759,7 +890,7 @@ bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath) {
     if (rc == VOCR_OK) {
         ctx->blob = buf;
         ctx->blob_bytes = (size_t)fsize;
-        ctx->lend_bytes = (size_t)fsize;
+        ctx->lend_bytes = lend_span_padded(ctx, (size_t)fsize);
         ctx->lent = false;
         snprintf(ctx->blob_path, sizeof(ctx->blob_path), "%s", filepath);
         return real_engine_load(ctx, buf, (size_t)fsize);
@@ -818,6 +949,97 @@ bool safir_ocr_vocr_restore_weights(SafirOcrBackend *backend) {
     }
     ctx->lent = false;
     return true;
+}
+
+/* ---- Vertical (tategaki) engine -------------------------------------------------- */
+/* A VOCR6_V blob next to the horizontal model. Tate columns are rotated 90 degrees and
+ * read by it (see recognize_one_line); without it they take the splice path. The blob's
+ * pool allocations append after the horizontal model's, so lend_weights (which hands out
+ * exactly the horizontal model's span) can never clobber it. Loading is one-shot per
+ * backend: the pool has no selective free, so replacing a loaded vertical engine needs
+ * the caller's pool reset + a fresh backend, like every other model load here. */
+
+bool safir_ocr_vocr_load_vertical_file(SafirOcrBackend *backend, const char *filepath) {
+    if (!backend || !backend->userdata || !filepath) { OCR_ERR("vertical model: bad argument"); return false; }
+    SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
+    if (ctx->vert) {
+        OCR_ERR("vertical model: already loaded");
+        return ctx->vert->real;
+    }
+    /* The vertical blob always lives in POOL_OCR_WEIGHTS, never in the caller's lent
+     * memory (set_model_memory): lending must restore this model's weights, not the
+     * vertical one's. Clearing the ext pointer for the load is enough (the pool is the
+     * attached block in the non-shared Switch layout; in shared layout the pool is the
+     * small context block and this load simply fails, leaving the splice fallback). */
+    uint8_t *saved_ext = s_ext_mem;
+    size_t saved_cap = s_ext_cap;
+    s_ext_mem = NULL;
+    s_ext_cap = 0;
+    char saved_err[sizeof(s_ocr_last_error)];
+    snprintf(saved_err, sizeof(saved_err), "%s", s_ocr_last_error);
+    const bool spot_was = s_spot_ok; /* create() clears it; the spotter blob is untouched here */
+    SafirOcrBackend *vb = safir_ocr_vocr_create(&ctx->config);
+    s_spot_ok = spot_was;
+    bool ok = false;
+    if (vb) {
+        SafirVocrContext *vctx = (SafirVocrContext *)vb->userdata;
+        vctx->is_vertical = true;
+        ok = safir_ocr_vocr_load_file(vb, filepath);
+        ctx->vert_backend = vb;
+        ctx->vert = vctx;
+        ctx->vert_enabled = ok;
+        ctx->vert_selftest = ok ? vctx->selftest : 0;
+    }
+    s_ext_mem = saved_ext;
+    s_ext_cap = saved_cap;
+    if (ok) {
+        s_vert_ctx = ctx; /* find_lines rotates tate frames for the spotter from here on */
+        snprintf(s_ocr_last_error, sizeof(s_ocr_last_error), "%s", saved_err); /* keep the main model's status */
+    } else {
+        char reason[sizeof(s_ocr_last_error)];
+        snprintf(reason, sizeof(reason), "%s", s_ocr_last_error);
+        OCR_ERR("vertical model failed: %s", reason);
+        ctx->vert = NULL;
+        ctx->vert_backend = NULL;
+        ctx->vert_enabled = false;
+    }
+    return ok;
+}
+
+bool safir_ocr_vocr_vertical_loaded(SafirOcrBackend *backend) {
+    if (!backend || !backend->userdata) return false;
+    SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
+    return ctx->vert && ctx->vert->real && ctx->vert_enabled;
+}
+
+void safir_ocr_vocr_set_vertical_enabled(SafirOcrBackend *backend, bool on) {
+    if (!backend || !backend->userdata) return;
+    SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
+    ctx->vert_enabled = on && ctx->vert && ctx->vert->real;
+}
+
+int safir_ocr_vocr_vertical_selftest_result(SafirOcrBackend *backend) {
+    if (!backend || !backend->userdata) return -2;
+    SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
+    return ctx->vert ? ctx->vert_selftest : -2;
+}
+
+/* The vertical engine's vocr_ctx for the running scan, created on first use (its arena
+ * comes from POOL_OCR_SCRATCH under the caller's mark, so the scan-end rewind frees it;
+ * callers clear ctx->vcv at scan entry). */
+static vocr_ctx *vert_vc(SafirVocrContext *ctx) {
+    if (!ctx->vert_enabled || !ctx->vert || !ctx->vert->real) return NULL;
+    if (ctx->vcv) return ctx->vcv;
+    SafirVocrContext *vctx = ctx->vert;
+    vocr_opts o;
+    real_engine_opts(&o);
+    const size_t need = vocr_arena_bytes(&vctx->vm, &o);
+    if (!need) return NULL;
+    void *arena = safir_alloc(POOL_OCR_SCRATCH, need);
+    vocr_ctx *vc = arena ? (vocr_ctx *)safir_alloc(POOL_OCR_SCRATCH, sizeof(vocr_ctx)) : NULL;
+    if (!vc || vocr_init(vc, &vctx->vm, &o, arena, need) != VOCR_OK) return NULL;
+    ctx->vcv = vc;
+    return vc;
 }
 
 static bool backend_vocr_init(SafirOcrBackend *self, const void *model_data, size_t model_bytes) {
@@ -933,6 +1155,37 @@ static bool placeholder_recognize(SafirOcrBackend *self,
     }
 
     SafirVocrContext *ctx = (SafirVocrContext *)self->userdata;
+
+    if (text_is_tate()) {
+        /* The placeholder engine slots synthetic tokens by horizontal position, so
+         * transposing the crop (columns become lines; glyphs sideways, which the
+         * fake engine does not care about) exercises the tate box/order plumbing:
+         * read the transpose against a transposed fake region, then swap axes back. */
+        const size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
+        uint8_t *tp = (uint8_t *)safir_alloc(POOL_OCR_SCRATCH, (size_t)crop_w * crop_h);
+        if (!tp) return false;
+        for (unsigned y = 0; y < crop_h; ++y)
+            for (unsigned x = 0; x < crop_w; ++x) tp[(size_t)x * crop_h + y] = gray_crop[(size_t)y * crop_w + x];
+        const SafirRect fake = safir_rect_make(screen_region.y, screen_region.x, screen_region.h, screen_region.w);
+        s_text_direction = SAFIR_TEXT_YOKO;
+        const bool ok = placeholder_recognize(self, tp, crop_h, crop_w, fake, out_result);
+        s_text_direction = SAFIR_TEXT_TATE;
+        safir_pool_rewind(POOL_OCR_SCRATCH, mark);
+        if (ok) {
+            for (unsigned l = 0; l < out_result->line_count; ++l)
+                for (uint16_t i = 0; i < out_result->lines[l].char_count; ++i) {
+                    const SafirRect b = out_result->lines[l].chars[i].screen_box;
+                    out_result->lines[l].chars[i].screen_box = safir_rect_make(b.y, b.x, b.h, b.w);
+                }
+            for (unsigned l = 0; l < out_result->line_count / 2; ++l) { /* columns right to left */
+                SafirTextLine t = out_result->lines[l];
+                out_result->lines[l] = out_result->lines[out_result->line_count - 1 - l];
+                out_result->lines[out_result->line_count - 1 - l] = t;
+            }
+            out_result->text_direction = SAFIR_TEXT_TATE;
+        }
+        return ok;
+    }
 
     /* Step 1: Perceptual Hash (dHash) & 0ms Cache Check */
     uint64_t current_dhash = safir_compute_dhash(gray_crop, crop_w, crop_h);
@@ -1564,9 +1817,151 @@ static void batch_add(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_c
     b->used += ex.frames;
 }
 
-static void recognize_one_line(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_crop, uint16_t crop_w,
-                               uint16_t crop_h, const VocrLine *L, SafirRect screen_region, SafirOcrResult *out_result,
-                               bool text_filter, float min_conf) {
+/* ---- Tategaki: splice a vertical column into a horizontal line ------------------ */
+/* The recognizer reads upright horizontal lines only (there is no vertical model in
+ * the asset set), and rotating a whole column would lay the glyphs on their side.
+ * A tategaki column is fixed-pitch stacked upright glyphs, so segment it along its
+ * length into one cell per glyph and paste the cells side by side, unrotated
+ * (identity copy per cell: glyphs stay upright): the result is an ordinary
+ * yokogaki line in reading order (top glyph first), n*L->w wide (one column-width
+ * cell per glyph) and the tallest segment high. Cell boundaries start as an even
+ * division of the ink extent (cell count from the pitch: autocorrelation of the ink
+ * row profile, below) and each interior boundary then snaps to the emptiest ink row
+ * nearby, like cell_layout_boxes' phase search. dst must hold dst_cap bytes. */
+static bool vertical_splice(const uint8_t *gray, uint16_t crop_w, const VocrLine *L, uint8_t *dst, size_t dst_cap,
+                            uint16_t *out_w, uint16_t *out_h, unsigned *ink_top_rel, unsigned *ink_h_out) {
+    if (!gray || !dst || L->w < 4 || L->h < 4 || L->w > CELL_MAX_COLS || L->h > CELL_MAX_COLS) return false;
+    static uint16_t prof_x[CELL_MAX_COLS], prof_y[CELL_MAX_COLS]; /* under the engine lock, like the cell code */
+    uint32_t hist[64] = { 0 };
+    for (unsigned y = 0; y < L->h; ++y) {
+        const uint8_t *row = gray + (size_t)(L->y + y) * crop_w + L->x;
+        for (unsigned x = 0; x < L->w; ++x) hist[row[x] >> 2]++;
+    }
+    unsigned bg_bin = 0;
+    for (unsigned bn = 1; bn < 64; ++bn) if (hist[bn] > hist[bg_bin]) bg_bin = bn;
+    const int bg = (int)(bg_bin * 4 + 2), thr = 64;
+    int ink_left = -1, ink_right = -1, ink_top = -1, ink_bottom = -1;
+    for (unsigned x = 0; x < L->w; ++x) {
+        unsigned ink = 0;
+        for (unsigned y = 0; y < L->h; ++y) {
+            const int v = gray[(size_t)(L->y + y) * crop_w + L->x + x];
+            if (L->dark ? (bg - v > thr) : (v - bg > thr)) ink++;
+        }
+        prof_x[x] = (uint16_t)ink;
+        if (ink >= 2) {
+            if (ink_left < 0) ink_left = (int)x;
+            ink_right = (int)x;
+        }
+    }
+    for (unsigned y = 0; y < L->h; ++y) {
+        unsigned ink = 0;
+        const uint8_t *row = gray + (size_t)(L->y + y) * crop_w + L->x;
+        for (unsigned x = 0; x < L->w; ++x) {
+            const int v = row[x];
+            if (L->dark ? (bg - v > thr) : (v - bg > thr)) ink++;
+        }
+        prof_y[y] = (uint16_t)ink;
+        if (ink >= 2) {
+            if (ink_top < 0) ink_top = (int)y;
+            ink_bottom = (int)y;
+        }
+    }
+    (void)prof_x;
+    if (ink_left < 0 || ink_top < 0) return false;
+    const unsigned ink_w = (unsigned)(ink_right - ink_left + 1);
+    const unsigned ink_h = (unsigned)(ink_bottom - ink_top + 1);
+    if (ink_w < 4 || ink_h < 4) return false;
+    /* Glyph pitch along the column: NOT the ink width (bearings make pitch up to
+     * ~1.3x the widest glyph ink). The ink-row profile is periodic with the pitch,
+     * so take the lag whose Pearson autocorrelation is strongest (smallest such lag
+     * near the best, so a multiple of the pitch does not win by a whisker). */
+    unsigned pitch = ink_w;
+    {
+        static float scores[CELL_MAX_COLS];
+        const unsigned lag_min = ink_w * 3 / 4 > 8 ? ink_w * 3 / 4 : 8;
+        unsigned lag_max = ink_h / 2;
+        if (lag_max > ink_w * 2) lag_max = ink_w * 2;
+        double best = -1.0;
+        for (unsigned lag = lag_min; lag <= lag_max; ++lag) {
+            const unsigned m = ink_h - lag;
+            double s1 = 0, s2 = 0;
+            for (unsigned i = 0; i < m; ++i) {
+                s1 += prof_y[ink_top + i] >= 2 ? 1.0 : 0.0;
+                s2 += prof_y[ink_top + lag + i] >= 2 ? 1.0 : 0.0;
+            }
+            const double m1 = s1 / m, m2 = s2 / m;
+            double num = 0, d1 = 0, d2 = 0;
+            for (unsigned i = 0; i < m; ++i) {
+                const double a = (prof_y[ink_top + i] >= 2 ? 1.0 : 0.0) - m1;
+                const double b = (prof_y[ink_top + lag + i] >= 2 ? 1.0 : 0.0) - m2;
+                num += a * b;
+                d1 += a * a;
+                d2 += b * b;
+            }
+            const double score = (d1 > 0 && d2 > 0) ? num / sqrt(d1 * d2) : 0.0;
+            scores[lag] = (float)score;
+            if (score > best) best = score;
+        }
+        if (best > 0.15) {
+            for (unsigned lag = lag_min; lag <= lag_max; ++lag)
+                if (scores[lag] >= 0.9 * best) { pitch = lag; break; }
+        }
+    }
+    /* Glyph cells along the column: the ink extent spans (n-1) pitches plus the last
+     * glyph's ink (small for a final 。), so count cells from the extent's span, and
+     * anchor boundaries at ink_top + i*pitch (an even division of the extent would
+     * drift when the last glyph's ink is short). */
+    unsigned n = (ink_h - 1) / pitch + 1;
+    if (n == 0) n = 1;
+    if (n > SAFIR_MAX_CHARS_PER_LINE) n = SAFIR_MAX_CHARS_PER_LINE;
+    unsigned bounds[SAFIR_MAX_CHARS_PER_LINE + 1];
+    bounds[0] = (unsigned)ink_top;
+    bounds[n] = (unsigned)ink_bottom + 1;
+    const unsigned reach = pitch / 3 > 1 ? pitch / 3 : 1;
+    for (unsigned i = 1; i < n; ++i) {
+        const unsigned ideal = (unsigned)ink_top + i * pitch;
+        unsigned lo = ideal > reach ? ideal - reach : bounds[i - 1] + 1;
+        if (lo <= bounds[i - 1]) lo = bounds[i - 1] + 1;
+        unsigned hi = ideal + reach < (unsigned)ink_bottom ? ideal + reach : (unsigned)ink_bottom;
+        if (hi < lo) hi = lo;
+        unsigned best = ideal, best_ink = UINT32_MAX, best_d = UINT32_MAX;
+        for (unsigned r = lo; r <= hi; ++r) {
+            const unsigned d = r > ideal ? r - ideal : ideal - r;
+            if (prof_y[r] < best_ink || (prof_y[r] == best_ink && d < best_d)) {
+                best_ink = prof_y[r];
+                best_d = d;
+                best = r;
+            }
+        }
+        bounds[i] = best;
+    }
+    /* Identity copy per cell (glyphs upright): cell i at dst x = i*L->w, its rows
+     * copied verbatim. The caller maps boxes back with the transposed fake region:
+     * a cell's dst x extent is the glyph's along-column extent, its dst y extent
+     * (the segment) becomes the across-column extent after the axis swap. */
+    unsigned dst_h = 0;
+    for (unsigned i = 0; i < n; ++i)
+        if (bounds[i + 1] > bounds[i] && bounds[i + 1] - bounds[i] > dst_h) dst_h = bounds[i + 1] - bounds[i];
+    const size_t dst_w = (size_t)n * L->w;
+    if (dst_h == 0 || dst_w * dst_h > dst_cap) return false;
+    memset(dst, bg < 0 ? 0 : (bg > 255 ? 255 : bg), dst_w * dst_h); /* cell padding rows: background */
+    for (unsigned i = 0; i < n; ++i) {
+        const unsigned seg_h = bounds[i + 1] > bounds[i] ? bounds[i + 1] - bounds[i] : 0;
+        for (unsigned r = 0; r < seg_h; ++r) {
+            const uint8_t *srow = gray + (size_t)(L->y + bounds[i] + r) * crop_w + L->x;
+            memcpy(dst + (size_t)r * dst_w + (size_t)i * L->w, srow, L->w);
+        }
+    }
+    *out_w = (uint16_t)dst_w;
+    *out_h = (uint16_t)dst_h;
+    *ink_top_rel = (unsigned)ink_top;
+    *ink_h_out = ink_h;
+    return true;
+}
+
+static void recognize_one_line_horiz(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_crop, uint16_t crop_w,
+                                     uint16_t crop_h, const VocrLine *L, SafirRect screen_region,
+                                     SafirOcrResult *out_result, bool text_filter, float min_conf) {
     if (L->w < 4 || L->h < 4) return;
     if (ctx->batch) {
         batch_add(ctx, vc, gray_crop, crop_w, crop_h, L, screen_region, text_filter, min_conf);
@@ -1584,6 +1979,113 @@ static void recognize_one_line(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_
     if (frames > REAL_MAX_FRAMES) frames = REAL_MAX_FRAMES;
     finish_line(ctx, gray_crop, crop_w, crop_h, L, screen_region, out_result, text_filter, min_conf, best, frames,
                 rw, conf);
+}
+
+/* Rotates column L of gray_crop 90 degrees counter-clockwise into dst (dst is L->h wide,
+ * L->w tall: the column's top becomes the left edge, its right edge the top). That is the
+ * orientation VOCR6_V is trained on (a whole column turned 90 degrees reads as a line),
+ * verified against the whole-frame rotation on host fixtures. dst must hold L->w * L->h. */
+static bool rotate_column(const uint8_t *gray, uint16_t crop_w, const VocrLine *L, uint8_t *dst, size_t dst_cap) {
+    if (!gray || !dst || L->w < 4 || L->h < 4 || (size_t)L->w * L->h > dst_cap) return false;
+    for (unsigned y = 0; y < L->h; ++y) {
+        const uint8_t *srow = gray + (size_t)(L->y + y) * crop_w + L->x;
+        for (unsigned x = 0; x < L->w; ++x)
+            dst[(size_t)(L->w - 1 - x) * L->h + y] = srow[x];
+    }
+    return true;
+}
+
+/* recognize_one_line in tate mode: splice the column (see vertical_splice) and read
+ * the splice as a horizontal line against a transposed fake screen region (fake x
+ * runs along the column = screen y, fake y runs across it = screen x), then swap
+ * the axes of the produced char boxes back. Everything downstream of the splice
+ * (CTC boxes, cell grid, ink snapping, filters) is the unchanged horizontal code
+ * operating in spliced coordinates. The streamed-head batch is bypassed for spliced
+ * lines (the splice is per-line scratch the batch would outlive; queued horizontal
+ * lines flush first so line order is kept), other lines keep using it. */
+static void recognize_one_line(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_crop, uint16_t crop_w,
+                               uint16_t crop_h, const VocrLine *L, SafirRect screen_region, SafirOcrResult *out_result,
+                               bool text_filter, float min_conf) {
+    if (!text_is_tate() || L->h <= L->w) { /* yoko, or a wide/single-glyph box: read as a line */
+        recognize_one_line_horiz(ctx, vc, gray_crop, crop_w, crop_h, L, screen_region, out_result, text_filter,
+                                 min_conf);
+        return;
+    }
+    /* Vertical engine loaded: rotate the column and read it with VOCR6_V instead of
+     * splicing it for the horizontal model. Same fake-region trick as the splice below
+     * (fake x runs along the column = screen y, fake y across it = screen x), plus the
+     * flip the rotation adds across the column (rotated row 0 is the column's right
+     * edge). Flush the horizontal batch first so line order is kept; the vertical
+     * context never batches (its batch stays NULL), so its lines read one by one. */
+    if (ctx->vert_enabled && ctx->vert && ctx->vert->real) {
+        vocr_ctx *vcv = vert_vc(ctx);
+        if (vcv) {
+            if (ctx->batch) batch_flush(ctx);
+            const size_t vmark = safir_pool_used(POOL_OCR_SCRATCH);
+            const size_t vcap = (size_t)L->w * L->h;
+            uint8_t *rot = (uint8_t *)safir_alloc(POOL_OCR_SCRATCH, vcap);
+            bool rotated = rot && rotate_column(gray_crop, crop_w, L, rot, vcap);
+            if (rotated) {
+                VocrLine synth = { 0, 0, L->h, L->w, L->dark };
+                const unsigned col_y0 = screen_region.y + (unsigned)L->y * screen_region.h / crop_h;
+                unsigned col_h = (unsigned)L->h * screen_region.h / crop_h;
+                const unsigned col_x = screen_region.x + (unsigned)L->x * screen_region.w / crop_w;
+                unsigned col_w = (unsigned)L->w * screen_region.w / crop_w;
+                if (col_h == 0) col_h = 1;
+                if (col_w == 0) col_w = 1;
+                const SafirRect fake = safir_rect_make((uint16_t)col_y0, (uint16_t)col_x, (uint16_t)col_h,
+                                                       (uint16_t)col_w);
+                const unsigned saved_count = out_result->line_count;
+                recognize_one_line_horiz(ctx->vert, vcv, rot, L->h, L->w, &synth, fake, out_result, text_filter,
+                                         min_conf);
+                if (saved_count < SAFIR_MAX_LINES_PER_BOX) { /* rotated axes back to screen axes, flipped across */
+                    SafirTextLine *tl = &out_result->lines[saved_count];
+                    for (uint16_t i = 0; i < tl->char_count; ++i) {
+                        const SafirRect b = tl->chars[i].screen_box;
+                        const int nx = 2 * (int)fake.y + (int)fake.h - (int)b.y - (int)b.h;
+                        tl->chars[i].screen_box = safir_rect_make((uint16_t)nx, b.x, b.h, b.w);
+                    }
+                }
+                safir_pool_rewind(POOL_OCR_SCRATCH, vmark);
+                return;
+            }
+            safir_pool_rewind(POOL_OCR_SCRATCH, vmark);
+            /* fall through to the splice path */
+        }
+    }
+    if (ctx->batch) batch_flush(ctx);
+    const size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
+    const size_t splice_cap = (size_t)L->w * L->h * 2;
+    uint8_t *splice = (uint8_t *)safir_alloc(POOL_OCR_SCRATCH, splice_cap);
+    uint16_t sw = 0, sh = 0;
+    unsigned ink_top = 0, ink_h = 0;
+    if (!splice || !vertical_splice(gray_crop, crop_w, L, splice, splice_cap, &sw, &sh, &ink_top, &ink_h)) {
+        safir_pool_rewind(POOL_OCR_SCRATCH, mark);
+        recognize_one_line_horiz(ctx, vc, gray_crop, crop_w, crop_h, L, screen_region, out_result, text_filter,
+                                 min_conf);
+        return;
+    }
+    VocrLine synth = { 0, 0, sw, sh, L->dark };
+    const unsigned ink_y0 = screen_region.y + (L->y + ink_top) * (unsigned)screen_region.h / crop_h;
+    unsigned ink_sh = ink_h * (unsigned)screen_region.h / crop_h;
+    if (ink_sh == 0) ink_sh = 1;
+    const unsigned col_x = screen_region.x + L->x * (unsigned)screen_region.w / crop_w;
+    unsigned col_w = L->w * (unsigned)screen_region.w / crop_w;
+    if (col_w == 0) col_w = 1;
+    const SafirRect fake = safir_rect_make((uint16_t)ink_y0, (uint16_t)col_x, (uint16_t)ink_sh, (uint16_t)col_w);
+    LineBatch *saved_batch = ctx->batch;
+    ctx->batch = NULL;
+    const unsigned saved_count = out_result->line_count;
+    recognize_one_line_horiz(ctx, vc, splice, sw, sh, &synth, fake, out_result, text_filter, min_conf);
+    ctx->batch = saved_batch;
+    if (saved_count < SAFIR_MAX_LINES_PER_BOX) { /* swap fake axes back to screen axes */
+        SafirTextLine *tl = &out_result->lines[saved_count];
+        for (uint16_t i = 0; i < tl->char_count; ++i) {
+            const SafirRect b = tl->chars[i].screen_box;
+            tl->chars[i].screen_box = safir_rect_make(b.y, b.x, b.h, b.w);
+        }
+    }
+    safir_pool_rewind(POOL_OCR_SCRATCH, mark);
 }
 
 static void finish_line(const SafirVocrContext *ctx, const uint8_t *gray_crop, uint16_t crop_w, uint16_t crop_h,
@@ -1632,6 +2134,7 @@ static void finish_line(const SafirVocrContext *ctx, const uint8_t *gray_crop, u
 static bool real_recognize(SafirVocrContext *ctx, const uint8_t *gray_crop, uint16_t crop_w, uint16_t crop_h,
                            SafirRect screen_region, SafirOcrResult *out_result, bool text_filter) {
     size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
+    ctx->vcv = NULL; /* the vertical arena of the last scan was rewound with its scratch mark */
 
     /* 1. Find dialogue lines (polarity-agnostic; reports dark-on-light per line). */
     VocrLinesImage li;
@@ -1713,7 +2216,9 @@ static bool vocr_recognize(SafirOcrBackend *self,
     }
     SafirVocrContext *ctx = (SafirVocrContext *)self->userdata;
     if (!ctx->real) {
-        return placeholder_recognize(self, gray_crop, crop_w, crop_h, screen_region, out_result);
+        const bool ok = placeholder_recognize(self, gray_crop, crop_w, crop_h, screen_region, out_result);
+        out_result->text_direction = (uint8_t)s_text_direction;
+        return ok;
     }
     if (ctx->lent) {
         OCR_ERR("model memory is lent out (safir_ocr_vocr_restore_weights not called)");
@@ -1726,11 +2231,13 @@ static bool vocr_recognize(SafirOcrBackend *self,
         memcpy(out_result, &ctx->cache->cached_result, sizeof(SafirOcrResult));
         out_result->dhash = current_dhash;
         out_result->cached = true;
+        out_result->text_direction = (uint8_t)s_text_direction; /* a cached result keeps its lines; the toggle rescans */
         return true;
     }
 
     memset(out_result, 0, sizeof(SafirOcrResult));
     out_result->dhash = current_dhash;
+    out_result->text_direction = (uint8_t)s_text_direction;
     bool ok = real_recognize(ctx, gray_crop, crop_w, crop_h, screen_region, out_result, false);
     if (ok && ctx->cache) {
         memcpy(&ctx->cache->cached_result, out_result, sizeof(SafirOcrResult));
@@ -1753,8 +2260,10 @@ SafirOcrBackend *safir_ocr_vocr_create(const SafirOcrConfig *config) {
 
     memset(ctx, 0, sizeof(SafirVocrContext));
     s_spot_ok = false; /* its blob was in POOL_OCR_WEIGHTS, which a new backend starts over */
+    s_vert_ctx = NULL; /* a new backend starts over: no vertical engine until one is loaded */
     if (config) {
         ctx->config = *config;
+        s_text_direction = ctx->config.text_direction == SAFIR_TEXT_TATE ? SAFIR_TEXT_TATE : SAFIR_TEXT_YOKO;
     } else {
         ctx->config.decoder_mode = SAFIR_DECODER_GREEDY;
         ctx->config.beam_width = 4;
@@ -1865,6 +2374,8 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
                         bool half_ready, const uint8_t *full, SafirScanPlan *plan) {
     if (!jpeg || !buf || !plan || region.w < 8 || region.h < 8) return -1;
     memset(plan, 0, sizeof(*plan));
+    plan->text_direction = (uint8_t)s_text_direction;
+    const bool tate = text_is_tate();
     const uint16_t hw = (uint16_t)((region.w + 1) / 2), hh = (uint16_t)((region.h + 1) / 2);
     if ((size_t)hw * hh > buf_cap) return -2;
 
@@ -1891,7 +2402,8 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
      * 30 px lines). Such tall, wide boxes are decoded once more at full resolution (rows
      * trimmed around their centre to fit buf, lowest box first: dialogue sits low), where the
      * finder separates the lines; the lines it finds replace the box. buf is free here: the
-     * half-resolution frame is no longer needed. */
+     * half-resolution frame is no longer needed. Tategaki transpose: a too-wide box that
+     * is long in y (glued columns), columns trimmed around their centre, rightmost first. */
     VocrLine lines[VOCR_LINES_MAX * 2];
     unsigned nlines = 0;
     {
@@ -1899,13 +2411,17 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
         unsigned ntall = 0;
         for (unsigned i = 0; i < set.count; ++i) {
             const VocrLine *L = &set.lines[i];
-            unsigned lh = L->h * 2u;
             /* > 112 px: also the console's 126 px box of that panel, which pass 2 read worse */
-            if (lh > 112 && lh <= 400 && L->w >= 3u * L->h) tall[ntall++] = (int)i;
+            const unsigned across = tate ? L->w * 2u : L->h * 2u; /* glyph size, screen px */
+            const bool glued = tate ? (across > 112 && across <= 400 && L->h >= 3u * L->w)
+                                    : (across > 112 && across <= 400 && L->w >= 3u * L->h);
+            if (glued) tall[ntall++] = (int)i;
         }
-        for (unsigned a = 1; a < ntall; ++a) /* lowest bottom edge first */
-            for (unsigned c = a; c > 0 && set.lines[tall[c]].y + set.lines[tall[c]].h >
-                                              set.lines[tall[c - 1]].y + set.lines[tall[c - 1]].h; --c) {
+        for (unsigned a = 1; a < ntall; ++a) /* lowest bottom edge first (tate: rightmost right edge first) */
+            for (unsigned c = a; c > 0; --c) {
+                const VocrLine *A = &set.lines[tall[c]], *B = &set.lines[tall[c - 1]];
+                const bool swap = tate ? (A->x + A->w > B->x + B->w) : (A->y + A->h > B->y + B->h);
+                if (!swap) break;
                 int t = tall[c]; tall[c] = tall[c - 1]; tall[c - 1] = t;
             }
         SafirJpegTarget rt[VOCR_LINES_MAX];
@@ -1921,13 +2437,24 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
             if (y0 < region.y) y0 = region.y;
             if (y1 > region.y + region.h) y1 = region.y + region.h;
             size_t w = (size_t)(x1 - x0), rows = (size_t)(y1 - y0);
-            size_t room = buf_cap > used ? (buf_cap - used) / w : 0;
-            if (rows > room) { /* trim around the centre */
-                if (room < 64) continue;
-                int cut = (int)(rows - room);
-                y0 += cut / 2;
-                y1 = y0 + (int)room;
-                rows = room;
+            if (tate) { /* trim columns around the centre to fit buf */
+                size_t room = buf_cap > used ? (buf_cap - used) / rows : 0;
+                if (w > room) {
+                    if (room < 64) continue;
+                    int cut = (int)(w - room);
+                    x0 += cut / 2;
+                    x1 = x0 + (int)room;
+                    w = room;
+                }
+            } else {
+                size_t room = buf_cap > used ? (buf_cap - used) / w : 0;
+                if (rows > room) { /* trim around the centre */
+                    if (room < 64) continue;
+                    int cut = (int)(rows - room);
+                    y0 += cut / 2;
+                    y1 = y0 + (int)room;
+                    rows = room;
+                }
             }
             rt[nrt].rect = safir_rect_make((uint16_t)x0, (uint16_t)y0, (uint16_t)w, (uint16_t)rows);
             rt[nrt].scale = 1;
@@ -1970,13 +2497,15 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
 
     /* One band per line (screen pixels), padded a little: the pass-1 box is accurate to a
      * half-resolution pixel. Lines taller than any dialogue line (textbox-sized detections)
-     * and slivers are skipped; junk that survives is dropped by the text filter later. */
+     * and slivers are skipped; junk that survives is dropped by the text filter later.
+     * Tategaki: one band per column; lh stays the glyph size (now the box width). */
     const int rx1 = region.x + region.w, ry1 = region.y + region.h;
     for (unsigned i = 0; i < nlines && plan->count < SAFIR_SCAN_MAX_BLOCKS; ++i) {
         const VocrLine *L = &lines[i];
-        int lh = (int)L->h * 2;
-        if (L->w < 4 || L->h < 4 || lh > 160 || L->w < L->h) continue;
+        int lh = (int)(tate ? L->w : L->h) * 2;
+        if (L->w < 4 || L->h < 4 || lh > 160 || (tate ? L->h < L->w : L->w < L->h)) continue;
         int padx = lh / 3 > 4 ? lh / 3 : 4, pady = lh / 6 > 2 ? lh / 6 : 2;
+        if (tate) { padx = lh / 6 > 2 ? lh / 6 : 2; pady = lh / 3 > 4 ? lh / 3 : 4; }
         int x0 = region.x + (int)L->x * 2 - padx, y0 = region.y + (int)L->y * 2 - pady;
         int x1 = region.x + (int)(L->x + L->w) * 2 + padx, y1 = region.y + (int)(L->y + L->h) * 2 + pady;
         if (x0 < region.x) x0 = region.x;
@@ -2165,11 +2694,109 @@ static unsigned split_line_at_gaps(const uint8_t *px, uint16_t stride, const Voc
     return n;
 }
 
+/* Tategaki transpose of split_line_at_gaps: split a glued column at wide empty row
+ * gaps along its length (art glued above/below the text), judging ink widths across
+ * the column the way the horizontal version judges ink heights. Pieces keep the
+ * column's full width (no classic re-find: that finder is horizontal). */
+static unsigned split_line_at_gaps_tate(const uint8_t *px, uint16_t stride, const VocrLine *L, VocrLine *out,
+                                        unsigned max) {
+    if (L->h < 16 || L->w < 8 || max == 0) return 0;
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    for (unsigned y = 0; y < L->h; ++y) {
+        const uint8_t *row = px + (size_t)(L->y + y) * stride + L->x;
+        for (unsigned x = 0; x < L->w; ++x) hist[row[x]]++;
+    }
+    const uint32_t total = (uint32_t)L->w * L->h;
+    int median = 0, ext = 0;
+    uint32_t acc = 0;
+    for (int v = 0; v < 256; ++v) { acc += hist[v]; if (acc * 2 >= total) { median = v; break; } }
+    acc = 0;
+    if (!L->dark) { for (int v = 255; v >= 0; --v) { acc += hist[v]; if (acc * 100 >= total) { ext = v; break; } } }
+    else          { for (int v = 0; v < 256; ++v)  { acc += hist[v]; if (acc * 100 >= total) { ext = v; break; } } }
+    if ((L->dark ? median - ext : ext - median) < 32) return 0;
+    const int thr = (median + ext) / 2;
+
+    /* Row ink, then runs of ink rows joined across gaps narrower than gap_min.
+     * A full column width: inter-glyph gaps (including around small punctuation
+     * like 。, whose ink sits at one end of its cell) stay inside one run; only
+     * art glued a whole glyph away above/below the column can separate. */
+    const unsigned gap_min = L->w > 8 ? L->w : 8;
+    unsigned seg0[8], seg1[8], nseg = 0;
+    int last_ink = -1, start = -1;
+    for (unsigned y = 0; y <= L->h; ++y) {
+        unsigned ink = 0;
+        if (y < L->h) {
+            const uint8_t *row = px + (size_t)(L->y + y) * stride + L->x;
+            for (unsigned x = 0; x < L->w && ink < 2; ++x) {
+                const int p = row[x];
+                if (L->dark ? p < thr : p > thr) ink++;
+            }
+        }
+        if (ink >= 2) {
+            if (start < 0) start = (int)y;
+            else if ((int)y - last_ink > (int)gap_min) {
+                if (nseg < 8) { seg0[nseg] = (unsigned)start; seg1[nseg] = (unsigned)last_ink; nseg++; }
+                start = (int)y;
+            }
+            last_ink = (int)y;
+        } else if (y == L->h && start >= 0) {
+            if (nseg < 8) { seg0[nseg] = (unsigned)start; seg1[nseg] = (unsigned)last_ink; nseg++; }
+        }
+    }
+    if (nseg < 2) return 0;
+
+    /* Ink columns of each run (its width across the column). */
+    unsigned left[8], right[8];
+    for (unsigned s = 0; s < nseg; ++s) {
+        left[s] = L->w; right[s] = 0;
+        for (unsigned y = seg0[s]; y <= seg1[s]; ++y) {
+            const uint8_t *row = px + (size_t)(L->y + y) * stride + L->x;
+            for (unsigned x = 0; x < L->w; ++x) {
+                const int p = row[x];
+                if (L->dark ? p < thr : p > thr) { if (x < left[s]) left[s] = x; if (x > right[s]) right[s] = x; break; }
+            }
+            for (unsigned x = L->w; x-- > 0;) {
+                const int p = row[x];
+                if (L->dark ? p < thr : p > thr) { if (x > right[s]) right[s] = x; break; }
+            }
+        }
+    }
+    unsigned m = 0; /* merged run count */
+    for (unsigned s = 1; s < nseg; ++s) {
+        unsigned wa = right[m] >= left[m] ? right[m] - left[m] + 1 : 1, wb = right[s] >= left[s] ? right[s] - left[s] + 1 : 1;
+        unsigned wmin = wa < wb ? wa : wb, wmax = wa < wb ? wb : wa;
+        unsigned gap = seg0[s] - seg1[m] - 1;
+        bool split = gap * 2 >= wmin * 3 || wmax * 10 > wmin * 14;
+        if (split) {
+            ++m;
+            seg0[m] = seg0[s]; seg1[m] = seg1[s]; left[m] = left[s]; right[m] = right[s];
+        } else {
+            seg1[m] = seg1[s];
+            if (left[s] < left[m]) left[m] = left[s];
+            if (right[s] > right[m]) right[m] = right[s];
+        }
+    }
+    nseg = m + 1;
+    if (nseg < 2) return 0;
+
+    unsigned n = 0;
+    for (unsigned s = 0; s < nseg && n < max; ++s) {
+        unsigned pad = L->w / 4;
+        unsigned y0 = seg0[s] > pad ? seg0[s] - pad : 0;
+        unsigned y1 = seg1[s] + 1 + pad < L->h ? seg1[s] + 1 + pad : L->h;
+        if (y1 - y0 < 4) continue;
+        out[n++] = (VocrLine){ L->x, L->y + y0, L->w, y1 - y0, L->dark };
+    }
+    return n;
+}
+
 /* recognize_one_line, after splitting a glued line into its pieces. */
 static void recognize_split(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *px, uint16_t w, uint16_t h,
                             const VocrLine *L, SafirRect screen, SafirOcrResult *out, float min_conf) {
     VocrLine pieces[4];
-    unsigned n = split_line_at_gaps(px, w, L, pieces, 4);
+    unsigned n = (text_is_tate() && L->h > L->w) ? split_line_at_gaps_tate(px, w, L, pieces, 4)
+                                                 : split_line_at_gaps(px, w, L, pieces, 4);
     if (s_scan_debug && n) fprintf(stderr, "  split %ux%u@%u,%u into %u pieces\n", L->w, L->h, L->x, L->y, n);
     if (n == 0) { recognize_one_line(ctx, vc, px, w, h, L, screen, out, true, min_conf); return; }
     for (unsigned k = 0; k < n && out->line_count < SAFIR_MAX_LINES_PER_BOX; ++k)
@@ -2190,6 +2817,15 @@ static bool is_kana_cp(uint32_t cp) { return cp >= 0x3041 && cp <= 0x30FF && cp 
 
 static bool is_kanji_cp(uint32_t cp) {
     return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || cp == 0x3005 /* 々 */;
+}
+
+/* True when tategaki column t has a kanji beside screen row y. */
+static bool kanji_beside(const SafirTextLine *t, int y) {
+    for (uint16_t i = 0; i < t->char_count; ++i) {
+        const SafirRect *r = &t->chars[i].screen_box;
+        if (y >= (int)r->y && y < (int)r->y + (int)r->h) return is_kanji_cp(t->chars[i].codepoint);
+    }
+    return false;
 }
 
 /* True when line t has a kanji under screen column x. */
@@ -2240,6 +2876,44 @@ static unsigned ink_height(const uint8_t *buf, const SafirScanPlan *plan, int x0
     return 0;
 }
 
+/* Width in screen pixels of the ink in the same rectangle, measured per column
+ * (the tategaki transpose of ink_height, for ruby beside a column). */
+static unsigned ink_width(const uint8_t *buf, const SafirScanPlan *plan, int x0, int x1, int y0, int y1) {
+    for (unsigned j = 0; j < plan->count; ++j) {
+        const SafirScanBlock *b = &plan->blocks[j];
+        if (x0 < b->screen.x || y0 < b->screen.y || x1 > b->screen.x + b->screen.w || y1 > b->screen.y + b->screen.h)
+            continue;
+        const int s = b->scale ? b->scale : 1;
+        const int bx0 = (x0 - b->screen.x) / s, bx1 = (x1 - b->screen.x) / s;
+        const int by0 = (y0 - b->screen.y) / s, by1 = (y1 - b->screen.y) / s;
+        if (bx1 <= bx0 || by1 <= by0 || bx1 > b->w || by1 > b->h) continue;
+        const uint8_t *px = buf + b->offset;
+        uint32_t hist[256];
+        memset(hist, 0, sizeof(hist));
+        for (int y = by0; y < by1; ++y)
+            for (int x = bx0; x < bx1; ++x) hist[px[(size_t)y * b->w + x]]++;
+        const uint32_t total = (uint32_t)((bx1 - bx0) * (by1 - by0));
+        uint32_t acc = 0;
+        int med = 0;
+        while (med < 255 && (acc += hist[med]) * 2 < total) ++med;
+        const int need = (by1 - by0) / 50 > 2 ? (by1 - by0) / 50 : 2;
+        int first = -1, last = -1;
+        for (int x = bx0; x < bx1; ++x) {
+            int n = 0;
+            for (int y = by0; y < by1; ++y) {
+                const int d = (int)px[(size_t)y * b->w + x] - med;
+                if (d > 64 || d < -64) ++n;
+            }
+            if (n >= need) {
+                if (first < 0) first = x;
+                last = x;
+            }
+        }
+        return first < 0 ? 0u : (unsigned)((last - first + 1) * s);
+    }
+    return 0;
+}
+
 /* Furigana: the line finder reads the ruby over a line's kanji as a line of its own (きのう
  * over 昨日), which put readings into the word list. A line is dropped as furigana when it is
  * all kana, sits on the line below it (overlapping it, or a gap under 0.6 of that line's
@@ -2255,7 +2929,28 @@ static void drop_furigana(SafirOcrResult *out, SafirRect *box, const uint8_t *bu
         bool kana = t->char_count > 0 && t->char_count <= 16;
         for (uint16_t i = 0; i < t->char_count && kana; ++i) kana = is_kana_cp(t->chars[i].codepoint);
         bool ruby = false;
-        if (kana) {
+        if (kana && text_is_tate()) {
+            /* Tategaki transpose: ruby sits in a small kana column immediately to
+             * the RIGHT of its kanji column, glyphs at about half size. */
+            const SafirRect a = box[l];
+            const int a_right = (int)a.x + (int)a.w, a_mid_y = (int)a.y + (int)a.h / 2;
+            for (unsigned m = 0; m < out->line_count && !ruby; ++m) {
+                if (m == l) continue;
+                const SafirRect b = box[m];
+                const int gap = (int)a.x - ((int)b.x + (int)b.w);
+                if (!((int)b.x < (int)a.x && gap * 10 <= (int)b.w * 6 && gap * 3 >= -2 * (int)a.w &&
+                      kanji_beside(&out->lines[m], a_mid_y)))
+                    continue;
+                int left_end = (int)b.x + (int)b.w; /* columns right of line m only */
+                if (left_end < (int)a.x) left_end = (int)a.x;
+                const unsigned ink_a = ink_width(buf, plan, left_end, a_right, a.y, a.y + a.h);
+                const unsigned ink_b = ink_width(buf, plan, b.x, b.x + b.w, b.y, b.y + b.h);
+                ruby = ink_a > 0 && ink_b > 0 && ink_a * 100 <= ink_b * 58;
+                if (s_scan_debug)
+                    fprintf(stderr, "  line %u beside line %u: ink %u vs %u px%s\n", l, m, ink_a, ink_b,
+                            ruby ? ": furigana, dropped" : "");
+            }
+        } else if (kana) {
             const SafirRect a = box[l];
             const int a_bottom = a.y + a.h, a_mid = a.x + a.w / 2;
             for (unsigned m = 0; m < out->line_count && !ruby; ++m) {
@@ -2286,6 +2981,9 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
     if (!backend || !backend->userdata || !buf || !plan || !out) return false;
     SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
     memset(out, 0, sizeof(*out));
+    ctx->vcv = NULL; /* the vertical arena of the last scan was rewound with its scratch mark */
+    out->text_direction = plan->text_direction;
+    const bool tate = plan->text_direction == SAFIR_TEXT_TATE; /* bands were planned for it */
     if (!ctx->real) { OCR_ERR("two-pass scan needs the real model"); return false; }
     if (ctx->lent) { OCR_ERR("model memory is lent out (safir_ocr_vocr_restore_weights not called)"); return false; }
     if (plan->count == 0) {
@@ -2336,15 +3034,17 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
             }
         }
 
-        const int cy = (int)b->h / 2;
+        /* Main candidate: nearest the band's centre across the reading direction
+         * (y for lines, x for columns). */
+        const int centre = tate ? (int)b->w / 2 : (int)b->h / 2;
         int best = -1, best_d = 0;
         for (unsigned k = 0; k < ncand; ++k) {
-            int mid = (int)(cand[k].y + cand[k].h / 2);
-            int d = mid > cy ? mid - cy : cy - mid;
+            int mid = tate ? (int)(cand[k].x + cand[k].w / 2) : (int)(cand[k].y + cand[k].h / 2);
+            int d = mid > centre ? mid - centre : centre - mid;
             if (best < 0 || d < best_d) { best = (int)k; best_d = d; }
         }
         VocrLine L;
-        if (best >= 0 && best_d * 3 <= (int)b->h) {
+        if (best >= 0 && best_d * 3 <= (int)(tate ? b->w : b->h)) {
             L = cand[best];
         } else {
             best = -1;
@@ -2358,14 +3058,22 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
         for (unsigned k = 0; k < ncand && out->line_count < SAFIR_MAX_LINES_PER_BOX; ++k) {
             if ((int)k == best) continue;
             const VocrLine *c = &cand[k];
-            if (c->y <= 1 || (int)(c->y + c->h) >= (int)b->h - 1) continue;                   /* clipped */
+            if (tate) {
+                if (c->x <= 1 || (int)(c->x + c->w) >= (int)b->w - 1) continue;               /* clipped */
+            } else if (c->y <= 1 || (int)(c->y + c->h) >= (int)b->h - 1) continue;            /* clipped */
             /* Overlaps the main line. Finder boxes are generous (63 px for 30 px glyphs), so the
              * boxes of two adjacent lines can share a few rows (console 2026-11-05: line 1 of a
              * two-line panel was skipped over a 6-row overlap); only a real overlap counts. */
             if (best >= 0) {
-                int ov = (int)(c->y + c->h < L.y + L.h ? c->y + c->h : L.y + L.h) - (int)(c->y > L.y ? c->y : L.y);
-                int hmin = (int)(c->h < L.h ? c->h : L.h);
-                if (ov * 3 > hmin) continue;
+                int ov, omin;
+                if (tate) {
+                    ov = (int)(c->x + c->w < L.x + L.w ? c->x + c->w : L.x + L.w) - (int)(c->x > L.x ? c->x : L.x);
+                    omin = (int)(c->w < L.w ? c->w : L.w);
+                } else {
+                    ov = (int)(c->y + c->h < L.y + L.h ? c->y + c->h : L.y + L.h) - (int)(c->y > L.y ? c->y : L.y);
+                    omin = (int)(c->h < L.h ? c->h : L.h);
+                }
+                if (ov * 3 > omin) continue;
             }
             recognize_split(ctx, &vc, px, b->w, b->h, c, b->screen, out, kMinExtraLineConfidence);
         }
@@ -2376,8 +3084,8 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
     }
     safir_pool_rewind(POOL_OCR_SCRATCH, mark);
 
-    /* Bands overlap: drop a line that mostly covers one already kept, then order top to
-     * bottom (extra lines can come out of order). */
+    /* Bands overlap: drop a line that mostly covers one already kept, then order in
+     * reading order (top to bottom; tate: right to left — extra lines can come out of order). */
     {
         SafirRect box[SAFIR_MAX_LINES_PER_BOX];
         for (unsigned l = 0; l < out->line_count; ++l) box[l] = line_screen_rect(&out->lines[l]);
@@ -2391,7 +3099,9 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
         }
         out->line_count = (uint16_t)kept;
         for (unsigned l = 1; l < out->line_count; ++l) {
-            for (unsigned m = l; m > 0 && box[m].y < box[m - 1].y; --m) {
+            for (unsigned m = l; m > 0; --m) {
+                const bool before = tate ? (box[m].x > box[m - 1].x) : (box[m].y < box[m - 1].y);
+                if (!before) break;
                 SafirTextLine t = out->lines[m]; out->lines[m] = out->lines[m - 1]; out->lines[m - 1] = t;
                 SafirRect r = box[m]; box[m] = box[m - 1]; box[m - 1] = r;
             }

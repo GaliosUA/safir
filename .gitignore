@@ -11,6 +11,8 @@ vc140.pdb
 __pycache__/
 build_switch.log
 sd_package/
+send to Switch/
 local_secrets/
 .cache/
 dist/
+debug/

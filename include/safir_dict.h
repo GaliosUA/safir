@@ -123,6 +123,7 @@ typedef struct SafirDictMatch {
     uint16_t gloss_len;
     uint16_t pos_mask;
     uint16_t freq_rank;           /* 1 = most common; reading-only keys +32768; 0 = unranked */
+    uint16_t pitch_mask;          /* accent positions as bits (bit n = drop after mora n; 0 = heiban) */
     uint16_t matched_chars;       /* characters of the line this entry covers */
     uint16_t matched_bytes;
     uint8_t steps;                /* deinflection rules applied (0 = exact) */

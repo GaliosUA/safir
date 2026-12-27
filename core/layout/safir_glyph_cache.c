@@ -60,10 +60,20 @@ SafirGlyph *safir_glyph_cache_get(SafirGlyphCache *c, uint64_t key, bool *is_new
 uint8_t *safir_glyph_cache_bitmap(SafirGlyphCache *c, SafirGlyph *g, uint16_t w, uint16_t h) {
     if (!c || !g) return NULL;
     size_t need = ((size_t)w * h + 7u) & ~(size_t)7u;
-    if (need == 0) return NULL;
+    if (need == 0 || need > c->arena_bytes) return NULL;
     if (c->arena_used + need > c->arena_bytes) {
-        c->reset_pending = true;
-        return NULL;
+        /* Full mid-string: reset and retry instead of dropping the glyph (the renderer
+         * draws a NULL bitmap as a blank, garbling the string). The reset memsets the
+         * slot table, so preserve this slot's key and metrics across it; the slot array
+         * itself does not move, so the caller's pointer stays valid. */
+        const size_t idx = (size_t)(g - c->slots);
+        SafirGlyph saved = *g;
+        safir_glyph_cache_reset(c);
+        c->slots[idx] = saved;
+        c->slots[idx].bitmap = NULL;
+        c->slots[idx].rendered = 0;
+        c->used++; /* the restored slot is occupied (reset zeroed the count) */
+        g = &c->slots[idx];
     }
     uint8_t *p = c->arena + c->arena_used;
     c->arena_used += need;

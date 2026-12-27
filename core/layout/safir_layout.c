@@ -87,7 +87,7 @@ bool safir_hit_test_touch_pos(const SafirTextLine *lines, int line_count, uint16
     return true;
 }
 
-SafirRect safir_compute_popup_rect(SafirRect active_word_box, uint16_t popup_w, uint16_t popup_h) {
+SafirRect safir_compute_popup_rect_dir(SafirRect active_word_box, uint16_t popup_w, uint16_t popup_h, int vertical) {
     uint16_t max_allowed_w = SAFIR_CLAMP_MAX_X - SAFIR_CLAMP_MIN_X; /* 1248 */
     uint16_t max_allowed_h = SAFIR_CLAMP_MAX_Y - SAFIR_CLAMP_MIN_Y; /* 688 */
 
@@ -104,8 +104,30 @@ SafirRect safir_compute_popup_rect(SafirRect active_word_box, uint16_t popup_w, 
      * If dialogue box is in the bottom half of 1280x720 (center_y >= 360),
      * place the popup directly ABOVE the word.
      * Otherwise, place BELOW the word.
+     * Tategaki: place the popup BESIDE the word instead (columns are tall; the
+     * free space is to the left/right): left when the word centre is in the
+     * right half, right otherwise, whichever side actually has room for the
+     * popup width; above/below when neither side does.
      */
-    if (word_center_y >= (SAFIR_SCREEN_HEIGHT / 2)) {
+    if (vertical) {
+        const int32_t room_left = (int32_t)active_word_box.x - SAFIR_POPUP_GAP_X - SAFIR_CLAMP_MIN_X;
+        const int32_t room_right = (int32_t)SAFIR_CLAMP_MAX_X - ((int32_t)active_word_box.x +
+                                          (int32_t)active_word_box.w + SAFIR_POPUP_GAP_X);
+        const bool prefer_left = word_center_x >= SAFIR_SCREEN_WIDTH / 2;
+        const bool use_left = prefer_left ? (room_left >= (int32_t)w) : (room_right < (int32_t)w && room_left >= (int32_t)w);
+        const bool use_right = !use_left && room_right >= (int32_t)w;
+        if (use_left) {
+            ideal_x = (int32_t)active_word_box.x - SAFIR_POPUP_GAP_X - (int32_t)w;
+            ideal_y = word_center_y - ((int32_t)h / 2);
+        } else if (use_right) {
+            ideal_x = (int32_t)active_word_box.x + (int32_t)active_word_box.w + SAFIR_POPUP_GAP_X;
+            ideal_y = word_center_y - ((int32_t)h / 2);
+        } else if (word_center_y >= (SAFIR_SCREEN_HEIGHT / 2)) { /* neither side fits: above/below, centred */
+            ideal_y = (int32_t)active_word_box.y - (int32_t)h - SAFIR_POPUP_GAP_Y;
+        } else {
+            ideal_y = (int32_t)active_word_box.y + (int32_t)active_word_box.h + SAFIR_POPUP_GAP_Y;
+        }
+    } else if (word_center_y >= (SAFIR_SCREEN_HEIGHT / 2)) {
         ideal_y = (int32_t)active_word_box.y - (int32_t)h - SAFIR_POPUP_GAP_Y;
     } else {
         ideal_y = (int32_t)active_word_box.y + (int32_t)active_word_box.h + SAFIR_POPUP_GAP_Y;
@@ -125,6 +147,10 @@ SafirRect safir_compute_popup_rect(SafirRect active_word_box, uint16_t popup_w, 
     if (clamped_y > max_y) clamped_y = max_y;
 
     return safir_rect_make((uint16_t)clamped_x, (uint16_t)clamped_y, w, h);
+}
+
+SafirRect safir_compute_popup_rect(SafirRect active_word_box, uint16_t popup_w, uint16_t popup_h) {
+    return safir_compute_popup_rect_dir(active_word_box, popup_w, popup_h, 0);
 }
 
 void safir_cursor_init(SafirCursorState *state, const SafirTextLine *lines, int line_count, SafirDict *dict) {

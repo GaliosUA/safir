@@ -95,6 +95,7 @@ namespace tsl {
         extern bool FloatingLayer;              ///< safir: with FullScreen, the layer is FullScreenFb* at 1:1 handheld pixels and can be moved (setLayerPos)
         extern u64 launchCombo;                 ///< Overlay activation key combo
         extern u64 extraLaunchCombo;            ///< safir: second combo that opens/hides this overlay (0 = none)
+        extern u64 extraLaunchCombo2;           ///< safir: third combo beside the other two (0 = none)
         extern bool twoFingerLaunch;            ///< safir: a second finger on the touch screen opens/hides this overlay
 
     }
@@ -811,6 +812,7 @@ namespace tsl {
             static size_t glyphCacheSize() { return glyphCacheState().arena_used; }
             static u32 glyphCacheResets() { return glyphCacheState().resets; }
 
+
             std::pair<u32, u32> drawString(const char* string, bool monospace, s32 x, s32 y, float fontSize, Color color, ssize_t maxWidth = 0) {
                 s32 maxX = x;
                 s32 currX = x;
@@ -867,6 +869,12 @@ namespace tsl {
                         g->advance = adv;
                     }
 
+                    /* safir: a slot marked rendered but without a bitmap would be skipped
+                     * forever (blank glyph, pen still advancing). Force one re-render. */
+                    if (g->rendered && g->bitmap == nullptr && g->w > 0 && g->h > 0) {
+                        g->rendered = 0;
+                    }
+
                     /* Bitmap only when the glyph is really drawn; into the cache's arena. */
                     if (!g->rendered && color.a != 0x0 && fontSize > 0 && !std::iswspace(currCharacter)) {
                         if (g->w == 0 || g->h == 0) {
@@ -875,8 +883,22 @@ namespace tsl {
                             const u16 gw = g->w, gh = g->h;
                             u8 *bmp = safir_glyph_cache_bitmap(&cache, g, gw, gh);
                             if (bmp != nullptr) {
-                                stbtt_MakeCodepointBitmap(static_cast<const stbtt_fontinfo *>(g->font), bmp, gw, gh, gw, g->scale, g->scale, currCharacter);
+                                stbtt_fontinfo *origFont = static_cast<stbtt_fontinfo *>(const_cast<void *>(g->font));
+                                stbtt_MakeCodepointBitmap(origFont, bmp, gw, gh, gw, g->scale, g->scale, currCharacter);
                                 g->rendered = 1;
+                                /* Glyphs first rendered while a scan holds its capture
+                                 * buffers can come out blank (stbtt's vertex allocations
+                                 * fail under heap pressure and it rasterises zero rows),
+                                 * and the blank bitmap must not be cached forever: leave
+                                 * the slot unrendered so the next frame retries -- by then
+                                 * the scan buffers are freed and the render succeeds.
+                                 * Capped so a genuinely blank glyph cannot churn forever. */
+                                u32 cov = 0;
+                                for (u32 i = 0; i < (u32)gw * gh; ++i) cov += bmp[i];
+                                if (currCharacter >= 0x20 && currCharacter != 0x7F && !std::iswspace(currCharacter) && cov == 0 &&
+                                    ++g->tries < 120) {
+                                    g->rendered = 0;
+                                }
                             }
                         }
                     }
@@ -2996,6 +3018,8 @@ namespace tsl {
      * @brief The top level Overlay class
      * @note Every Tesla overlay should have exactly one Overlay class initializing services and loading the default Gui
      */
+    namespace impl { static inline bool* g_overlayOpenFlag = nullptr; }
+
     class Overlay {
     protected:
         /**
@@ -3058,14 +3082,13 @@ namespace tsl {
          *
          */
         void show() {
-            if (this->m_disableNextAnimation) {
-                this->m_animationCounter = 5;
-                this->m_disableNextAnimation = false;
-            }
-            else {
-                this->m_fadeInAnimationPlaying = true;
-                this->m_animationCounter = 0;
-            }
+            /* safir: no fade-in. The first cold scan blocks update() for ~1 s, which
+             * starves animationLoop() of iterations and leaves the first popup at
+             * partial opacity (ghosted background, dim illegible text) until the
+             * next show. Full opacity from the first frame instead. */
+            this->m_disableNextAnimation = false;
+            this->m_fadeInAnimationPlaying = false;
+            this->m_animationCounter = 5;
 
             this->onShow();
 
@@ -3078,14 +3101,15 @@ namespace tsl {
          *
          */
         void hide() {
-            if (this->m_disableNextAnimation) {
-                this->m_animationCounter = 0;
-                this->m_disableNextAnimation = false;
-            }
-            else {
-                this->m_fadeOutAnimationPlaying = true;
-                this->m_animationCounter = 5;
-            }
+            /* safir: instant hide (see show()). */
+            this->m_disableNextAnimation = false;
+            this->m_fadeOutAnimationPlaying = false;
+            this->m_animationCounter = 0;
+            /* safir: clear overlayOpen before shouldHide so the poller never sees a stale
+             * "open" state and never swallows the next combo as a hide-toggle (B-hide race). */
+            if (impl::g_overlayOpenFlag != nullptr)
+                *impl::g_overlayOpenFlag = false;
+            this->m_shouldHide = true;
 
             this->onHide();
         }
@@ -3166,9 +3190,11 @@ namespace tsl {
          *
          * @return should hide
          */
+    public:
         bool shouldHide() {
             return this->m_shouldHide;
         }
+    private:
 
         /**
          * @brief Weather or not hte Gui should get closed
@@ -3474,6 +3500,8 @@ namespace tsl {
             HidAnalogStickState joyStickPosLeft = { 0 }, joyStickPosRight = { 0 };
         };
 
+        /* (g_overlayOpenFlag declared before Overlay for hide() access) */
+
 
         /**
          * @brief Extract values from Tesla settings file
@@ -3570,20 +3598,30 @@ namespace tsl {
                     const u64 extraCombo = tsl::cfg::extraLaunchCombo;
                     const bool mainComboHit = ((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo;
                     const bool extraComboHit = extraCombo != 0 && ((shData->keysHeld & extraCombo) == extraCombo) && (shData->keysDown & extraCombo);
+                    const u64 extraCombo2 = tsl::cfg::extraLaunchCombo2;
+                    const bool extraCombo2Hit = extraCombo2 != 0 && ((shData->keysHeld & extraCombo2) == extraCombo2) && (shData->keysDown & extraCombo2);
                     /* safir: two fingers on the screen, for games that use the button combo themselves. It fires
                      * once, when the second finger lands; lifting both fingers re-arms it. */
                     static s32 s_prevTouches = 0;
                     const s32 touches = shData->touchState.count;
                     const bool touchHit = tsl::cfg::twoFingerLaunch && touches >= 2 && s_prevTouches < 2;
                     s_prevTouches = touches;
-                    if (mainComboHit || extraComboHit || touchHit) {
+                    if (mainComboHit || extraComboHit || extraCombo2Hit || touchHit) {
                         if (shData->overlayOpen) {
-                            tsl::Overlay::get()->hide();
-                            shData->overlayOpen = false;
-                        }
-                        else
+                            if (!tsl::Overlay::get()->shouldHide()) {
+                                tsl::Overlay::get()->hide();
+                                /* overlayOpen cleared inside hide(); keep in sync here too. */
+                                shData->overlayOpen = false;
+                            }
+                            /* GUI already requested hide: do not consume the combo. */
+                        } else {
                             eventFire(&shData->comboEvent);
+                        }
                     }
+
+                    /* Keep overlayOpen synced during GUI-initiated hides (prevents stale "open"). */
+                    if (shData->overlayOpen && tsl::Overlay::get()->shouldHide())
+                        shData->overlayOpen = false;
 
                     shData->keysDownPending |= shData->keysDown;
                 }
@@ -3661,6 +3699,7 @@ namespace tsl {
         impl::SharedThreadData shData;
 
         shData.running = true;
+        impl::g_overlayOpenFlag = &shData.overlayOpen;
 
         Thread backgroundThread;
         threadCreate(&backgroundThread, impl::backgroundEventPoller, &shData, nullptr, 0x1000, 0x2c, -2);
@@ -3690,7 +3729,12 @@ namespace tsl {
 
             eventWait(&shData.comboEvent, UINT64_MAX);
             eventClear(&shData.comboEvent);
-            shData.overlayOpen = true;
+            {
+                std::scoped_lock lock(shData.dataMutex);
+                shData.overlayOpen = true;
+                /* Drop buttons pressed while hidden (e.g. B on HOME) so they don't replay on open. */
+                shData.keysDownPending = 0;
+            }
 
 
             hlp::requestForeground(true);
@@ -3722,8 +3766,12 @@ namespace tsl {
 
             hlp::requestForeground(false);
 
-            shData.overlayOpen = false;
-            eventClear(&shData.comboEvent);
+            {
+                std::scoped_lock lock(shData.dataMutex);
+                shData.overlayOpen = false;
+            }
+            /* Don't clear comboEvent here: a combo pressed during hide/cleanup should be
+             * handled by the next loop iteration instead of being swallowed. */
         }
 
         eventClose(&shData.comboEvent);
@@ -3758,6 +3806,7 @@ namespace tsl::cfg {
     bool FloatingLayer = false;
     u64 launchCombo = HidNpadButton_L | HidNpadButton_Down | HidNpadButton_StickR;
     u64 extraLaunchCombo = 0;
+    u64 extraLaunchCombo2 = 0;
     bool twoFingerLaunch = true;
 }
 

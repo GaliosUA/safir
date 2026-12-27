@@ -21,6 +21,7 @@ typedef struct SafirOcrConfig {
     uint8_t beam_width;    /* Beam width (e.g. 4) */
     float min_confidence;  /* Minimum confidence [0.0f .. 1.0f] */
     bool use_dhash_cache;  /* 0ms fast path when dHash distance <= 3 */
+    uint8_t text_direction; /* SafirTextDirection; also settable at runtime below */
 } SafirOcrConfig;
 
 /* Forward declaration */
@@ -39,7 +40,7 @@ struct SafirOcrBackend {
     bool (*init)(SafirOcrBackend *self, const void *model_data, size_t model_bytes);
 
     /**
-     * Spot horizontal text lines and recognize Japanese dialogue characters.
+     * Spot text lines (or, in tate mode, vertical columns) and recognize Japanese dialogue.
      * Maps all character bounding boxes from crop-space back to screen coordinates (1280x720).
      * 
      * @param self Backend instance.
@@ -131,6 +132,15 @@ int safir_ocr_vocr_selftest_result(void);
 void safir_ocr_vocr_set_line_finder(int finder);
 
 /**
+ * Selects the text direction scans expect (SafirTextDirection; default yoko).
+ * Tate mode reads vertical columns top-to-bottom, columns right to left. Applies to
+ * safir_scan_prepare* and every recognize path (like the line finder, a module
+ * setting rather than per-backend state: the overlay has one backend).
+ */
+void safir_ocr_vocr_set_text_direction(int direction);
+int safir_ocr_vocr_text_direction(void);
+
+/**
  * Loads VOCR6 model from a .vocr file on disk (or sdmc).
  */
 bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath);
@@ -169,6 +179,22 @@ void safir_ocr_vocr_set_spotter_enabled(bool on);
 /** Calls the spotter answered, and calls that fell back to the classic finder, since start. */
 void safir_ocr_vocr_spotter_stats(unsigned *runs, unsigned *fallbacks);
 
+/* Optional vertical (tategaki) engine: a VOCR6_V blob (e.g. VOCR6_V_w8.vocr, 801 KB,
+ * upstream vita-vn-ocr release v0.4.2-vertical6.1) loaded alongside the horizontal model.
+ * In tate scans, tall column boxes are rotated 90 degrees and read by this engine instead
+ * of being spliced into a horizontal line for the horizontal model; when no vertical
+ * engine is loaded (or it is disabled), the splice path runs unchanged. The vertical
+ * blob's weights append after the main model's in POOL_OCR_WEIGHTS: safir_ocr_vocr_weights_bytes()
+ * on its path tells the caller how much extra room to reserve for it (plus ~64 KB for the
+ * rotated-frame buffer tate line finding borrows from the weights pool's free tail). */
+bool safir_ocr_vocr_load_vertical_file(SafirOcrBackend *backend, const char *filepath);
+bool safir_ocr_vocr_vertical_loaded(SafirOcrBackend *backend);
+void safir_ocr_vocr_set_vertical_enabled(SafirOcrBackend *backend, bool on);
+/* Smoke self-test of the vertical engine: -2 no vertical engine, -1 not run, 0 failed,
+ * 1 passed. Unlike the horizontal self-test it only checks the network runs (the embedded
+ * test line is horizontal, which a vertical model must not be judged by). */
+int safir_ocr_vocr_vertical_selftest_result(SafirOcrBackend *backend);
+
 /* Two-pass scan of a JPEG screenshot (see safir_ocr_vocr.c). Pass 1 finds lines at half
  * resolution; pass 2 re-reads each line as its own band, at full resolution when small. */
 #define SAFIR_SCAN_MAX_BLOCKS 20 /* 16 lines (SAFIR_MAX_LINES_PER_BOX) plus a few junk bands */
@@ -184,6 +210,7 @@ typedef struct SafirScanPlan {
     SafirScanBlock blocks[SAFIR_SCAN_MAX_BLOCKS];
     uint8_t count;
     uint8_t pass1_lines; /* lines found at half resolution */
+    uint8_t text_direction; /* SafirTextDirection the bands were planned for */
 } SafirScanPlan;
 
 /**

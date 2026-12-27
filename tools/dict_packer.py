@@ -74,6 +74,14 @@ DICT_FLAG_RANKED = 1
 
 BLOCK_SIZE = 16384  # 16 KB uncompressed glossary block
 
+def to_hiragana(s: str) -> str:
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
+
+
+def to_katakana(s: str) -> str:
+    return "".join(chr(ord(c) + 0x60) if "ぁ" <= c <= "ゖ" else c for c in s)
+
+
 def parse_pos_tags(tag_str: str) -> int:
     mask = 0
     if not tag_str:
@@ -257,17 +265,24 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
                             term, mode, val = item[0], item[1], item[2]
                             if mode == "pitch":
                                 reading = term
-                                pos_num = 0
+                                positions = []
                                 if isinstance(val, dict):
                                     reading = val.get("reading", term)
-                                    plist = val.get("pitches", [])
-                                    if plist and isinstance(plist[0], dict):
-                                        pos_num = plist[0].get("position", 0)
+                                    # ALL variants count (the old code kept only pitches[0]
+                                    # and overwrote earlier banks: nearly every packed mask
+                                    # ended up 0, so pitch fields/contours never fired).
+                                    for p in val.get("pitches", []):
+                                        if isinstance(p, dict) and isinstance(p.get("position"), int):
+                                            positions.append(p["position"])
                                 elif isinstance(val, int):
-                                    pos_num = val
-                                mask = 1 << min(pos_num, 15)
-                                pitches[(term, reading)] = mask
-                                pitches[(term, "")] = mask
+                                    positions = [val]
+                                mask = 0
+                                for pos_num in positions:
+                                    if 0 <= pos_num <= 15:
+                                        mask |= 1 << pos_num
+                                if mask:
+                                    pitches[(term, reading)] = pitches.get((term, reading), 0) | mask
+                                    pitches[(term, "")] = pitches.get((term, ""), 0) | mask
                 except Exception as e:
                     print(f"Warning parsing meta bank {name}: {e}", file=sys.stderr)
 
@@ -328,6 +343,10 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
             else:
                 glossary = " ".join(f"{i + 1}) {gl}" for i, (_, gl) in enumerate(senses))
             pitch_mask = pitches.get((term, reading), pitches.get((term, ""), 0))
+            if not pitch_mask:
+                # Meta-bank readings are often katakana where term banks use hiragana:
+                # retry both key forms with the other kana block.
+                pitch_mask = pitches.get((term, to_hiragana(reading)), 0) | pitches.get((term, to_katakana(reading)), 0)
             # hoshidicts: the lowest rank among rows for this reading and rows with no reading
             fr = min((v for v in (freqs.get((term, reading)), freqs.get((term, ""))) if v), default=0)
             if freqs:  # a frequency dictionary was given: its rank first, unlisted words after
@@ -338,7 +357,24 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
             kana_rank = KANA_FREQS.get((term, reading), 0)
             entries.append(TermEntry(term, reading, glossary, g["pos"], pitch_mask, freq_rank, kana_rank))
 
+    # A pitch-only zip (meta banks, no term banks) yields no entries above: return its
+    # pitches keyed by (term, reading-or-"") so main() can merge them into the real
+    # dictionary's entries. Detected by the caller via the empty-entries + pitches case.
+    if not entries and pitches:
+        return pitches  # type: ignore[return-value]
+
     return entries
+
+def merge_pitch_overlay(entries: List[TermEntry], pitches: Dict[Tuple[str, str], int]) -> None:
+    """Union a pitch-only bank's masks into dictionary entries (kana-normalised)."""
+    if not pitches:
+        return
+    for e in entries:
+        m = pitches.get((e.term, e.reading), 0) | pitches.get((e.term, ""), 0)
+        if not m:
+            m = pitches.get((e.term, to_hiragana(e.reading)), 0) | pitches.get((e.term, to_katakana(e.reading)), 0)
+        if m:
+            e.pitch_mask |= m
 
 def load_json_fixture(json_path: str) -> List[TermEntry]:
     entries: List[TermEntry] = []
@@ -590,16 +626,25 @@ def main():
                 print(f"Frequency ranks from {inp}: {n:,} rows")
 
     all_entries: List[TermEntry] = []
+    pitch_overlays: List[Dict[Tuple[str, str], int]] = []
     for inp in args.inputs:
         if inp.endswith(".zip"):
             print(f"Loading Yomitan zip dictionary: {inp}")
-            all_entries.extend(load_yomitan_zip(inp, freqs))
+            loaded = load_yomitan_zip(inp, freqs)
+            if isinstance(loaded, dict):  # pitch-only bank: merge after all entries load
+                pitch_overlays.append(loaded)
+                print(f"  pitch overlay: {len(loaded):,} keys (merged into dictionary entries)")
+            else:
+                all_entries.extend(loaded)
         elif inp.endswith(".json"):
             print(f"Loading JSON fixture dictionary: {inp}")
             all_entries.extend(load_json_fixture(inp))
         else:
             print(f"Unknown input file format: {inp}", file=sys.stderr)
             sys.exit(1)
+
+    for overlay in pitch_overlays:
+        merge_pitch_overlay(all_entries, overlay)
 
     if not all_entries:
         print("ERROR: No dictionary entries found in input files!", file=sys.stderr)

@@ -23,6 +23,7 @@ extern "C" {
 #include "safir_prescan.h"
 #include "safir_region_suggest.h"
 #include "safir_anki.h"
+#include "safir_pitch.h"
 #include "anki_net.h"
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +43,9 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 
 static SafirDict s_switch_dict;
+static SafirAnkiSettings s_anki; /* defaults applied in initServices before the config is read */
+static bool s_anki_is_kiku = false; /* chosen note type has Kiku's Expression/Sentence fields */
+static bool s_anki_fields_asked = false; /* a fields fetch was kicked off at least once */
 static const char *kGamesIniPath = "sdmc:/config/safir/games.ini";
 static u64 s_title_id = 0;      /* the running game, read again every time the overlay opens */
 static bool s_region_known = false;
@@ -67,6 +71,8 @@ static u32 s_ocr_load_ms = 0;   /* model read + self-test, for the status line *
 static u32 s_last_scan_ms = 0;  /* capture + OCR + lookup of the last scan */
 static u32 s_reload_ms = 0;     /* re-reading the OCR model after the capture borrowed its memory */
 
+enum DictSource { DICT_JMDICT = 0, DICT_KOTONOHATE_EN = 1, DICT_KOTONOHATE_JA = 2, DICT_SOURCE_COUNT = 3 };
+static int s_dict_source = DICT_JMDICT;
 static char s_dict_status[160] = "Dict: not loaded yet";
 static char s_region_status[160] = "";
 static char s_ocr_status[160]  = "OCR: not loaded yet";
@@ -113,6 +119,8 @@ static bool s_no_text_retried = false;
 
 /* Result of the current scan (~16 KB, off the stack). */
 static SafirOcrResult s_ocr_res;
+/* True when the last scan was read as tategaki (its result carries the direction). */
+static bool scan_vertical(void) { return s_ocr_res.text_direction == SAFIR_TEXT_TATE; }
 /* The last OCR's screenshot (FNV-1a fingerprint, size, region): a scan of the same picture
  * reuses s_ocr_res instead of decoding and recognizing it again (console 2026-11-25: an
  * unchanged menu took 1.1 s twice). */
@@ -133,15 +141,22 @@ static bool s_region_saved = false; /* the running game has a games.ini textbox 
 
 /* Search order: both data folders, every accepted file name. */
 static const char *s_asset_dirs[] = { "sdmc:/switch/safir/", "sdmc:/safir/" };
-static const char *s_dict_names[] = { "dict.bin", "safir_dict.bin", "jmdict.bin" };
 static const char *s_ocr_names[]  = { "VOCR6.2_S_w8.vocr", "ocr.vocr", "ocr", "model.vocr" };
 /* The Normal model: about half the Small model's character errors, 1.19 MB instead of 0.82 MB. */
 static const char *s_ocr_normal_names[] = { "VOCR6.2_N_w8g2.vocr", "VOCR6.2_N_w8.vocr" };
+/* Vertical (tategaki) model, loaded next to the horizontal one in tate mode. */
+static const char *s_vertical_names[] = { "VOCR6_V_w8.vocr", "VOCR6.2_V_w8.vocr" };
 /* config.ini ocr_model: auto (Normal when the heap has room for it, else Small), small, normal. */
 enum { OCR_MODEL_AUTO = 0, OCR_MODEL_SMALL = 1, OCR_MODEL_NORMAL = 2 };
 static int s_ocr_model_pref = OCR_MODEL_AUTO;
 /* config.ini save_scans=1: keep each scan's screenshot (scan_1..4.jpg in sdmc:/switch/safir/). */
 static bool s_save_scans = false;
+static bool s_pitch = false; /* config.ini pitch_accent=1: blue pitch contour over the reading */
+/* Settings "Text direction": false = yoko (horizontal), true = tate (vertical columns). */
+static bool s_tategaki = false;
+static bool s_dir_changed = false; /* toggled in Settings: rescan when Settings closes */
+static bool s_tate_model_off = false; /* config.ini tate_model=off: tategaki uses the splice fallback */
+static char s_vertical_model_path[96] = ""; /* found by find_vertical_model() */
 /* Chosen at start-up (choose_ocr_model): the file, and the heap block POOL_OCR_WEIGHTS lives in,
  * sized to that model. The Switch build has no static weights pool (SAFIR_OCR_WEIGHTS_EXTERNAL). */
 static char s_ocr_model_path[96] = "";
@@ -180,7 +195,10 @@ static void copy_utf8_trunc(char *dst, size_t cap, const char *src) {
 /* Writes what the OCR actually saw, so a failed scan can be reproduced on a PC:
  *   sdmc:/switch/safir/debug_screen.jpg  the full caps:sc screenshot
  *   sdmc:/switch/safir/debug_crop.pgm    the 2x grey crop handed to the recognizer */
+static bool s_logging = true; /* config.ini logging=0/1 (default on): gates every log file below */
+
 static void dump_debug_capture(const uint8_t *crop, uint16_t w, uint16_t h) {
+    if (!s_logging) return;
     FILE *f = fopen("sdmc:/switch/safir/debug_crop.pgm", "wb");
     if (f) {
         fprintf(f, "P5\n%u %u\n255\n", (unsigned)w, (unsigned)h);
@@ -193,10 +211,12 @@ static void dump_debug_capture(const uint8_t *crop, uint16_t w, uint16_t h) {
 
 /* What the two-pass scan looked at, for bug reports: sdmc:/switch/safir/debug_scan.txt. */
 static void write_scan_log(const SafirScanPlan *plan, unsigned lines_read) {
+    if (!s_logging) return;
     FILE *f = fopen("sdmc:/switch/safir/debug_scan.txt", "w");
     if (!f) return;
-    fprintf(f, "pass 1: %u candidate lines; pass 2: %u bands; %u Japanese lines read\n",
-            (unsigned)plan->pass1_lines, (unsigned)plan->count, lines_read);
+    fprintf(f, "pass 1: %u candidate lines; pass 2: %u bands; %u Japanese lines read; direction %s\n",
+            (unsigned)plan->pass1_lines, (unsigned)plan->count, lines_read,
+            plan->text_direction == SAFIR_TEXT_TATE ? "tate" : "yoko");
     for (unsigned j = 0; j < plan->count; ++j) {
         const SafirScanBlock *b = &plan->blocks[j];
         fprintf(f, "band %u: %ux%u at %u,%u, line %u px, scale %u, %s text\n", j, b->screen.w, b->screen.h,
@@ -232,6 +252,7 @@ static void evlog_hold(bool hold) {
     }
 }
 static void evlog(const char *fmt, ...) {
+    if (!s_logging) return; /* logging=0: no event log, no rotation */
     if (s_event_t0 == 0) s_event_t0 = armGetSystemTick();
     if (s_event_lines >= kMaxEvents) {
         if (s_event_file) { fclose(s_event_file); s_event_file = nullptr; }
@@ -277,15 +298,52 @@ static bool file_exists(const char *path) {
     return true;
 }
 
+static const char *dict_source_label(int src) {
+    switch (src) {
+        case DICT_KOTONOHATE_EN: return "Kotonohate EN";
+        case DICT_KOTONOHATE_JA: return "Kotonohate JP";
+        default: return "JMdict";
+    }
+}
+static const char *dict_source_cfg(int src) {
+    switch (src) {
+        case DICT_KOTONOHATE_EN: return "kotonohate_en";
+        case DICT_KOTONOHATE_JA: return "kotonohate_jp";
+        default: return "jmdict";
+    }
+}
+static int dict_source_parse(const std::string &v) {
+    if (v == "kotonohate_en" || v == "kotonohate-en" || v == "terms_en" || v == "terms-en") return DICT_KOTONOHATE_EN;
+    if (v == "kotonohate_ja" || v == "kotonohate-ja" || v == "kotonohate_jp" || v == "kotonohate-jp" ||
+        v == "terms_ja" || v == "terms-ja" || v == "terms_jp" || v == "terms-jp") return DICT_KOTONOHATE_JA;
+    return DICT_JMDICT;
+}
+
+/* Dictionary file names per source. JMdict keeps the legacy auto-detect names for
+ * backward compatibility; Kotonohate uses explicit names (terms-only packs). */
+static const char *const s_jmdict_names[] = { "dict.bin", "safir_dict.bin", "jmdict.bin" };
+static const char *const s_kotonohate_en_names[] = { "kotonohate_en.bin", "kotonohate-en.bin", "terms-en.bin" };
+static const char *const s_kotonohate_ja_names[] = { "kotonohate_jp.bin", "kotonohate_ja.bin", "kotonohate-jp.bin", "kotonohate-ja.bin", "terms-ja.bin", "terms-jp.bin" };
+
+static void dict_source_names(int src, const char *const **names, size_t *count) {
+    if (src == DICT_KOTONOHATE_EN) { *names = s_kotonohate_en_names; *count = ARRAY_LEN(s_kotonohate_en_names); }
+    else if (src == DICT_KOTONOHATE_JA) { *names = s_kotonohate_ja_names; *count = ARRAY_LEN(s_kotonohate_ja_names); }
+    else { *names = s_jmdict_names; *count = ARRAY_LEN(s_jmdict_names); }
+}
+
 /* Which dictionary to use. A ranked pack (SAFIR_DICT_FLAG_RANKED, written by the current
  * tools/dict_packer.py) always wins over an older file, then the search order
- * (sdmc:/switch/safir/dict.bin first). The old rule, "most entries wins", picked a stale
+ * (sdmc:/switch/safir/ first). The old rule, "most entries wins", picked a stale
  * unranked 896k-entry pack over the new 554k-entry one: は -> 破, が -> 駕. Files under
  * 1000 entries (test fixtures) are used only when nothing else is there. */
 static void *s_page_cache = nullptr; /* allocated in initServices, before the framebuffers */
 static const size_t kPageCacheBytes = 2 * SAFIR_L2_PAGE_SIZE; /* 64 KB: ~8x fewer SD reads per scan */
 
 static void load_dictionary(void) {
+    const char *const *names = s_jmdict_names;
+    size_t name_count = ARRAY_LEN(s_jmdict_names);
+    dict_source_names(s_dict_source, &names, &name_count);
+
     char best_path[96] = "";
     long best_score = -1;
     long best_entries = 0;
@@ -295,9 +353,9 @@ static void load_dictionary(void) {
 
     int order = 0;
     for (size_t d = 0; d < ARRAY_LEN(s_asset_dirs); ++d) {
-        for (size_t n = 0; n < ARRAY_LEN(s_dict_names); ++n, ++order) {
+        for (size_t n = 0; n < name_count; ++n, ++order) {
             char path[96];
-            snprintf(path, sizeof(path), "%s%s", s_asset_dirs[d], s_dict_names[n]);
+            snprintf(path, sizeof(path), "%s%s", s_asset_dirs[d], names[n]);
             if (!file_exists(path)) continue;
             const char *why = nullptr;
             uint16_t flags = 0;
@@ -322,7 +380,8 @@ static void load_dictionary(void) {
             snprintf(s_dict_status, sizeof(s_dict_status), "Dict ERR %s", first_bad);
         } else {
             snprintf(s_dict_status, sizeof(s_dict_status),
-                     "Dict ERR: no dict.bin in sdmc:/switch/safir/ or sdmc:/safir/");
+                     "Dict ERR: no %s in sdmc:/switch/safir/ or sdmc:/safir/ (%s)",
+                     names[0], dict_source_label(s_dict_source));
         }
         return;
     }
@@ -346,8 +405,40 @@ static void load_dictionary(void) {
                  "Dict WARN: %s is an old unranked pack (%ld entries): copy the new dict.bin%s", best_path,
                  best_entries, extra);
     } else {
-        snprintf(s_dict_status, sizeof(s_dict_status), "Dict OK: %s (%ld entries%s)", best_path, best_entries, extra);
+        snprintf(s_dict_status, sizeof(s_dict_status), "Dict OK: %s (%ld entries, %s%s)", best_path, best_entries,
+                 dict_source_label(s_dict_source), extra);
     }
+}
+
+/* The vertical (tategaki) model file, if the user copied it next to the other models.
+ * Found once and cached in s_vertical_model_path (choose_ocr_model reserves its room). */
+static bool find_vertical_model(void) {
+    if (s_vertical_model_path[0]) return true;
+    struct stat st;
+    for (size_t d = 0; d < ARRAY_LEN(s_asset_dirs); ++d) {
+        for (size_t n = 0; n < ARRAY_LEN(s_vertical_names); ++n) {
+            char path[96];
+            snprintf(path, sizeof(path), "%s%s", s_asset_dirs[d], s_vertical_names[n]);
+            if (stat(path, &st) == 0 && st.st_size > 80) {
+                copy_utf8_trunc(s_vertical_model_path, sizeof(s_vertical_model_path), path);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Loads the vertical engine into the running backend, when wanted and possible. The
+ * core falls back to the splice when it is not loaded, so a false here only ever
+ * costs tate accuracy, never a scan. Called at model load (tate on) and when the
+ * direction is toggled to tate. */
+static bool try_load_vertical_model(void) {
+    if (s_tate_model_off || !s_switch_ocr || !s_ocr_loaded) return false;
+    if (safir_ocr_vocr_vertical_loaded(s_switch_ocr)) return true;
+    if (!find_vertical_model()) return false;
+    const bool ok = safir_ocr_vocr_load_vertical_file(s_switch_ocr, s_vertical_model_path);
+    evlog("vertical model %s: %s", ok ? "loaded" : "failed", s_vertical_model_path);
+    return ok;
 }
 
 static void load_ocr_model(void) {
@@ -364,7 +455,8 @@ static void load_ocr_model(void) {
     safir_pool_reset(POOL_OCR_SCRATCH); /* the load-time self-test borrows scratch */
     /* No dHash cache: it fingerprints the scanned area at 9x8, and for a full-screen scan a
      * new dialogue line barely changes that, so every rescan returned the first result. */
-    SafirOcrConfig ocr_cfg = {SAFIR_DECODER_GREEDY, 1, 0.5f, false};
+    SafirOcrConfig ocr_cfg = {SAFIR_DECODER_GREEDY, 1, 0.5f, false,
+                              (uint8_t)(s_tategaki ? SAFIR_TEXT_TATE : SAFIR_TEXT_YOKO)};
     s_switch_ocr = safir_ocr_vocr_create(&ocr_cfg);
     if (!s_switch_ocr) {
         snprintf(s_ocr_status, sizeof(s_ocr_status), "OCR ERR: POOL_OCR_WEIGHTS OOM creating backend (cap %zu B)",
@@ -398,6 +490,18 @@ static void load_ocr_model(void) {
         snprintf(s_ocr_status, sizeof(s_ocr_status), "OCR OK: VOCR6.2 %s, self-test pass, %u ms, lines: %s",
                  s_ocr_model_label, (unsigned)s_ocr_load_ms,
                  spot_ok ? "textspot8" : s_use_spotter ? "classic (textspot8 file missing)" : "classic");
+    }
+    if (s_tategaki && !s_tate_model_off) {
+        /* Vertical engine next to the horizontal model (its room was reserved in
+         * choose_ocr_model). Missing or unloadable: the splice reads tate instead. */
+        size_t used = strlen(s_ocr_status);
+        if (try_load_vertical_model()) {
+            snprintf(s_ocr_status + used, sizeof(s_ocr_status) - used, " | V-model OK");
+        } else if (s_vertical_model_path[0]) {
+            snprintf(s_ocr_status + used, sizeof(s_ocr_status) - used, " | V-model ERR");
+        } else {
+            snprintf(s_ocr_status + used, sizeof(s_ocr_status) - used, " | V-model missing (splice)");
+        }
     }
 }
 
@@ -474,10 +578,12 @@ static void choose_popup_size(void) {
     /* For bug reports: what the overlay had to work with on this console. */
     snprintf(s_mem_head, sizeof(s_mem_head), "%s\n%s\ncapture block %zu KB, framebuffers %zu KB, reserve %zu KB\n",
              s_res_note, s_ocr_model_note, kCaptureBlockBytes / 1024, framebuffer_cost(pw, ph) / 1024, kReserve / 1024);
-    FILE *f = fopen("sdmc:/switch/safir/memory.log", "w");
-    if (f) {
-        fputs(s_mem_head, f);
-        fclose(f);
+    if (s_logging) {
+        FILE *f = fopen("sdmc:/switch/safir/memory.log", "w");
+        if (f) {
+            fputs(s_mem_head, f);
+            fclose(f);
+        }
     }
 }
 
@@ -539,6 +645,26 @@ static void choose_shared_model(void) {
  * counts them); otherwise Small. normal takes Normal whenever it can be allocated (the
  * popup then shrinks to what is left). */
 static void choose_ocr_model(size_t later_blocks) {
+    /* Vertical model room: in tate mode the VOCR6_V blob loads next to the horizontal
+     * model in this same block (its weights append after the main model's), so reserve
+     * its streamed size when tate is on and the file is present -- the room must exist
+     * before the block is taken. Tate toggled on later loads it only if the block has
+     * room left (the settings note says when it needs a restart instead). Sharing the
+     * popup's framebuffers cannot hold two models: it gives way (runtime only, config kept). */
+    const bool want_vert = s_tategaki && !s_tate_model_off && find_vertical_model();
+    const size_t vbytes = want_vert ? safir_ocr_vocr_weights_bytes(s_vertical_model_path) : 0;
+    /* + its backend/context, + 64 KB: find_lines rotates tate frames for the spotter
+     * out of the weights pool's free tail (rot + spotter arena together exceed the
+     * 320 KB scratch pool at full-frame half resolution, which silently disabled the
+     * spotter). 64 KB covers region scans (the usual tate setup); a full-screen tate
+     * scan whose rotation does not fit falls back to the classic finder + V model,
+     * which reads correctly, instead of costing the popup a size step. */
+    const size_t vert_room = vbytes ? vbytes + 16 * 1024 + 64 * 1024 : 0;
+    bool share_forced_off = false;
+    if (s_share_fb && vbytes) {
+        s_share_fb = false;
+        share_forced_off = true;
+    }
     if (s_share_fb) {
         /* The model goes into the framebuffers during scans (choose_shared_model picks it once the
          * popup size is known); only the backend and its context need heap. */
@@ -568,7 +694,7 @@ static void choose_ocr_model(size_t later_blocks) {
     struct Cand { const char *path; size_t bytes; const char *label; } cands[2];
     int nc = 0;
     if (have_n) {
-        if (s_ocr_model_pref == OCR_MODEL_NORMAL || nbytes + kOcrContextBytes + after <= free0) {
+        if (s_ocr_model_pref == OCR_MODEL_NORMAL || nbytes + vert_room + kOcrContextBytes + after <= free0) {
             cands[nc++] = { npath, nbytes, "Normal" };
         } else {
             why = ", Normal skipped: not enough memory (Small is used)";
@@ -578,7 +704,7 @@ static void choose_ocr_model(size_t later_blocks) {
     }
     if (have_s) cands[nc++] = { spath, sbytes, "Small" };
     for (int i = 0; i < nc; ++i) {
-        size_t cap = (cands[i].bytes + kOcrContextBytes + 15) & ~(size_t)15;
+        size_t cap = (cands[i].bytes + vert_room + kOcrContextBytes + 15) & ~(size_t)15;
         void *mem = aligned_alloc(16, cap);
         if (!mem) continue;
         if (!safir_pool_attach(POOL_OCR_WEIGHTS, mem, cap)) { free(mem); continue; }
@@ -589,6 +715,12 @@ static void choose_ocr_model(size_t later_blocks) {
                  s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
                  (i > 0 && have_n && s_ocr_model_pref != OCR_MODEL_SMALL && !why[0])
                      ? ", Normal did not fit in memory" : why);
+        if (vbytes || share_forced_off) {
+            char extra[80];
+            snprintf(extra, sizeof(extra), "%s%s", vbytes ? " + vertical model" : "",
+                     share_forced_off ? " (share_popup_memory off for it)" : "");
+            strncat(s_ocr_model_note, extra, sizeof(s_ocr_model_note) - strlen(s_ocr_model_note) - 1);
+        }
         return;
     }
     snprintf(s_ocr_model_note, sizeof(s_ocr_model_note), nc ? "no memory for the OCR model (%zu KB free)"
@@ -600,6 +732,7 @@ static void choose_ocr_model(size_t later_blocks) {
  * so a report shows how close the overlay came to running out (not just the start). */
 static size_t s_low_free = 0;
 static void note_heap_low(const char *when) {
+    if (!s_logging) return;
     size_t f = largest_free_block();
     if (s_low_free != 0 && f >= s_low_free) return;
     s_low_free = f;
@@ -923,7 +1056,7 @@ static void scan_process(void) {
          * ZL+ZR shows the previous line": a stale capture, or a stale popup. */
         uint32_t fp = 2166136261u; /* FNV-1a */
         for (size_t i = 0; i < jpeg_size; ++i) fp = (fp ^ jpeg[i]) * 16777619u;
-        if (s_save_scans) {
+        if (s_logging && s_save_scans) {
             char path[64];
             snprintf(path, sizeof(path), "sdmc:/switch/safir/scan_%u.jpg", (unsigned)((s_scan_no - 1) % 4 + 1));
             FILE *jf = fopen(path, "wb");
@@ -950,7 +1083,8 @@ static void scan_process(void) {
         /* Not on open: reopening sometimes returns the previous screenshot although the screen
          * changed (album, menus; console 2026-11-25), and that one must not be served faster. */
         reuse = !s_scan_is_on_show && s_prev_ocr_ok && fp == s_prev_ocr_fp && jpeg_size == s_prev_ocr_size && rect.x == s_prev_ocr_rect.x &&
-                rect.y == s_prev_ocr_rect.y && rect.w == s_prev_ocr_rect.w && rect.h == s_prev_ocr_rect.h;
+                rect.y == s_prev_ocr_rect.y && rect.w == s_prev_ocr_rect.w && rect.h == s_prev_ocr_rect.h &&
+                s_ocr_res.text_direction == (uint8_t)(s_tategaki ? SAFIR_TEXT_TATE : SAFIR_TEXT_YOKO);
         if (reuse) evlog("scan #%u: same screenshot as scan #%u: its OCR result is reused", (unsigned)s_scan_no,
                          s_prev_ocr_scan);
     }
@@ -1199,184 +1333,8 @@ static void prescan_stop_thread(void) {
     s_pre_started = false;
 }
 
-/* ---- Anki (AnkiConnect on a PC): one job at a time on its own thread, because sockets
- * block for seconds. Buffers are static (about 25 KB); the sockets are opened per job. */
-static SafirAnkiSettings s_anki;
-static char s_anki_front[512], s_anki_back[4096];
-static char s_anki_req[6144], s_anki_http[8192], s_anki_resp[4096];
-static char s_anki_found[8][16];
-static int s_anki_found_n = 0;
-enum AnkiJob { ANKI_IDLE, ANKI_SEND, ANKI_SCAN, ANKI_LISTS, ANKI_FIELDS };
-/* Decks, note types and the note type's fields from AnkiConnect, for the Settings rows (there
- * is no keyboard in the overlay). Written by the Anki thread, read when no job runs. -1: not
- * loaded. */
-static char s_anki_decks[16][64];
-static int s_anki_decks_n = -1;
-static char s_anki_models[16][64];
-static int s_anki_models_n = -1;
-static char s_anki_fields[8][64];
-static int s_anki_fields_n = -1;
-static char s_anki_job_model[64];
-static AnkiJob s_anki_job = ANKI_IDLE;
-static Thread s_anki_thread;
-static bool s_anki_thread_live = false;
-static std::atomic<bool> s_anki_done{ false };
-static char s_anki_msg[160];
-static char s_anki_job_host[48];
-static char s_anki_log[160]; /* written by the Anki thread, logged by anki_poll (main thread) */
 static void save_config(const char *combo);
 static char s_scan_combo_name[48] = "ZL+ZR";
-
-/* One POST; HTTP status (0: no connection) and the body. */
-static int anki_post(const char *host, const char *json, const char **body, size_t *body_len, int timeout_ms) {
-    *body = "";
-    *body_len = 0;
-    const size_t n = safir_anki_http_post(host, SAFIR_ANKI_PORT, json, s_anki_http, sizeof(s_anki_http));
-    if (n == 0) return 0;
-    const int got = safir_net_post(host, SAFIR_ANKI_PORT, s_anki_http, n, s_anki_resp, sizeof(s_anki_resp), timeout_ms);
-    if (got <= 0) return 0;
-    return safir_anki_http_status(s_anki_resp, (size_t)got, body, body_len);
-}
-
-static void anki_thread(void *) {
-    if (safir_net_wifi() == 0) {
-        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: no network. Connect the Switch to Wi-Fi.");
-        s_anki_done = true;
-        return;
-    }
-    char diag[96];
-    const size_t free_kb = largest_free_block() / 1024;
-    const uint32_t nrc = safir_net_open(diag, sizeof(diag));
-    if (nrc != 0) {
-        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: network did not start (%04u-%04u)", 2000u + R_MODULE(nrc),
-                 R_DESCRIPTION(nrc));
-        snprintf(s_anki_log, sizeof(s_anki_log), "anki: socketInitialize failed, %zu KB free: %s", free_kb, diag);
-        s_anki_done = true;
-        return;
-    }
-    const char *body;
-    size_t blen;
-    if (s_anki_job == ANKI_SEND) {
-        const int st = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 4000);
-        safir_anki_reply_message(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
-    } else if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) {
-        static char req[256];
-        int st = 0;
-        if (s_anki_job == ANKI_LISTS) {
-            s_anki_decks_n = s_anki_models_n = -1;
-            if (safir_anki_list_request(&s_anki, "deckNames", nullptr, req, sizeof(req))) {
-                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
-                s_anki_decks_n = safir_anki_parse_names(st, body, blen, s_anki_decks, 16);
-            }
-            if (s_anki_decks_n >= 0 && safir_anki_list_request(&s_anki, "modelNames", nullptr, req, sizeof(req))) {
-                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
-                s_anki_models_n = safir_anki_parse_names(st, body, blen, s_anki_models, 16);
-            }
-        }
-        s_anki_fields_n = -1;
-        if ((s_anki_job == ANKI_FIELDS || s_anki_models_n >= 0) &&
-            safir_anki_list_request(&s_anki, "modelFieldNames", s_anki_job_model, req, sizeof(req))) {
-            st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
-            s_anki_fields_n = safir_anki_parse_names(st, body, blen, s_anki_fields, 8);
-        }
-        if (st == 0)
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "No answer from Anki at %s. Is Anki open?", s_anki_job_host);
-        else if (s_anki_job == ANKI_LISTS && (s_anki_decks_n < 0 || s_anki_models_n < 0))
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki did not list its decks (HTTP %d). Wrong key?", st);
-        else if (s_anki_fields_n < 2)
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "Note type \"%s\" needs two fields.", s_anki_job_model);
-        else if (s_anki_job == ANKI_LISTS)
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: %d decks, %d note types. \uE07B\uE07C picks.", s_anki_decks_n,
-                     s_anki_models_n);
-        else
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "Fields: %s / %s", s_anki_fields[0], s_anki_fields[1]);
-        snprintf(s_anki_log, sizeof(s_anki_log), "anki lists: decks %d, note types %d, fields of \"%s\" %d (HTTP %d)",
-                 s_anki_decks_n, s_anki_models_n, s_anki_job_model, s_anki_fields_n, st);
-    } else {
-        static char open[16][16];
-        uint32_t me = 0;
-        int checked = 0;
-        const int k = safir_net_scan(SAFIR_ANKI_PORT, open, 16, &me, &checked);
-        int needs_key = 0;
-        s_anki_found_n = 0;
-        for (int i = 0; i < k && s_anki_found_n < 8; ++i) {
-            const int st = anki_post(open[i], safir_anki_version_request(), &body, &blen, 2000);
-            const int v = safir_anki_version_of(st, body, blen);
-            if (v == -2) ++needs_key;
-            if (v >= 0 || v == -2) snprintf(s_anki_found[s_anki_found_n++], 16, "%s", open[i]);
-        }
-        char mine[16];
-        safir_ip_text(me, mine, sizeof(mine));
-        if (me == 0)
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "No network: connect the Switch to Wi-Fi.");
-        else if (s_anki_found_n == 0)
-            snprintf(s_anki_msg, sizeof(s_anki_msg),
-                     "No Anki near %s. AnkiConnect config: \"webBindAddress\": \"0.0.0.0\"", mine);
-        else
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "Found Anki on %s%s%s", s_anki_found[0],
-                     s_anki_found_n > 1 ? " (\uE07B\uE07C picks another)" : "", needs_key ? " (needs a key)" : "");
-        snprintf(s_anki_log, sizeof(s_anki_log), "anki scan from %s: %d hosts checked, %d with the port open, %d AnkiConnect",
-                 mine, checked, k, s_anki_found_n);
-    }
-    safir_net_close();
-    s_anki_done = true;
-}
-
-static void anki_join(void) {
-    if (!s_anki_thread_live) return;
-    threadWaitForExit(&s_anki_thread);
-    threadClose(&s_anki_thread);
-    s_anki_thread_live = false;
-}
-
-static bool anki_start(AnkiJob job) {
-    if (s_anki_job != ANKI_IDLE) return false;
-    anki_join();
-    s_anki_job = job;
-    s_anki_done = false;
-    s_anki_log[0] = '\0';
-    snprintf(s_anki_job_host, sizeof(s_anki_job_host), "%s", s_anki.host);
-    snprintf(s_anki_job_model, sizeof(s_anki_job_model), "%s", s_anki.model);
-    Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, 0x8000, 0x3B, -2);
-    if (R_FAILED(rc)) {
-        s_anki_job = ANKI_IDLE;
-        return false;
-    }
-    rc = threadStart(&s_anki_thread);
-    if (R_FAILED(rc)) {
-        threadClose(&s_anki_thread);
-        s_anki_job = ANKI_IDLE;
-        return false;
-    }
-    s_anki_thread_live = true;
-    return true;
-}
-
-/* Main thread, every frame: hands a finished job's message to the screen. */
-static bool anki_poll(char *note, size_t note_cap) {
-    if (s_anki_job == ANKI_IDLE || !s_anki_done) return false;
-    anki_join();
-    const AnkiJob job = s_anki_job;
-    s_anki_job = ANKI_IDLE;
-    if (s_anki_log[0]) evlog("%s", s_anki_log);
-    evlog("anki: %s", s_anki_msg);
-    if ((job == ANKI_LISTS || job == ANKI_FIELDS) && s_anki_fields_n >= 2 &&
-        strcmp(s_anki_job_model, s_anki.model) == 0) {
-        /* The card goes into the note type's first two fields (Front/Back, or their names in a
-         * localised Anki). */
-        snprintf(s_anki.front, sizeof(s_anki.front), "%s", s_anki_fields[0]);
-        snprintf(s_anki.back, sizeof(s_anki.back), "%s", s_anki_fields[1]);
-        save_config(s_scan_combo_name);
-    }
-    if (job == ANKI_SCAN && s_anki_found_n > 0) {
-        bool keep = false;
-        for (int i = 0; i < s_anki_found_n; ++i) keep |= strcmp(s_anki_found[i], s_anki.host) == 0;
-        if (!keep) snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[0]);
-        save_config(s_scan_combo_name);
-    }
-    snprintf(note, note_cap, "%s", s_anki_msg);
-    return true;
-}
 
 /* sdmc:/config/safir/config.ini, [safir] scan_combo=ZL+ZR (libtesla key names: L R ZL ZR
  * LS RS DUP DDOWN DLEFT DRIGHT A B X Y MINUS PLUS). The combo opens the overlay, which
@@ -1404,6 +1362,9 @@ static void save_config(const char *combo) {
                "; OCR model: auto (Normal when the overlay memory has room, else Small), small or normal.\n"
                "; Normal (VOCR6.2_N_w8g2.vocr) makes about half the mistakes and needs ~220 KB more memory.\n"
                "ocr_model=%s\n"
+               "; Dictionary (terms): jmdict (default), kotonohate_en, or kotonohate_jp.\n"
+               "; Kotonohate files go next to dict.bin as kotonohate_en.bin / kotonohate_jp.bin (terms only).\n"
+               "dictionary=%s\n"
                "; 1: the OCR model borrows the popup's memory during a scan instead of its own (saves\n"
                "; ~0.6-1.2 MB; the popup is hidden while scanning). Experimental.\n"
                "share_popup_memory=%d\n"
@@ -1415,21 +1376,34 @@ static void save_config(const char *combo) {
                "save_scans=%d\n"
                "; 1: instant scans. While Safir is hidden it watches the textbox and reads new text in the\n"
                "; background, so opening it shows the words at once. Uses ~110 KB and some battery.\n"
-               "instant_scan=%d\n",
+               "instant_scan=%d\n"
+               "; Text direction: yoko (horizontal lines) or tate (vertical columns, top-to-bottom,\n"
+               "; columns right-to-left). Tate works best with the textspot8 line finder.\n"
+               "text_direction=%s\n"
+               "; Vertical model for tate: auto (VOCR6_V_w8.vocr next to the other models, loaded\n"
+               "; in tate mode) or off (columns are spliced together for the horizontal model).\n"
+               "tate_model=%s\n"
+               "; Anki (AnkiConnect-compatible server on the tablet/PC, port 8765; Minus in the\n"
+               "; popup sends the shown entry as a card). host/deck/model in Settings; key only\n"
+               "; when the server requires one.\n"
+               "anki_host=%s\nanki_deck=%s\nanki_model=%s\nanki_front=%s\nanki_back=%s\nanki_key=%s\nanki_audio=%d\nanki_check_duplicates=%d\n"
+               "; 1: write events.log/memory.log/debug dumps to sdmc:/switch/safir/ (bug reports).\n"
+               "; 0: no log files at all (slightly faster scans).\n"
+               "logging=%d\n"
+               "; 1: blue pitch contour over the word's reading in the popup (R3 cycles variants).\n"
+               "pitch_accent=%d\n",
             combo, width,
             s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
+            dict_source_cfg(s_dict_source),
             s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
-            s_save_scans ? 1 : 0, s_instant ? 1 : 0);
-    fprintf(f, "; Anki (AnkiConnect add-on on a PC; Settings > Anki PC finds it). In AnkiConnect's config\n"
-               "; set \"webBindAddress\": \"0.0.0.0\" so the Switch can reach it. - in the popup adds a card.\n"
-               "anki_host=%s\nanki_deck=%s\nanki_model=%s\nanki_front=%s\nanki_back=%s\nanki_key=%s\n",
-            s_anki.host, s_anki.deck, s_anki.model, s_anki.front, s_anki.back, s_anki.key);
+            s_save_scans ? 1 : 0, s_instant ? 1 : 0, s_tategaki ? "tate" : "yoko", s_tate_model_off ? "off" : "auto",
+            s_anki.host, s_anki.deck, s_anki.model, s_anki.front, s_anki.back, s_anki.key, s_anki.audio ? 1 : 0, s_anki.check_duplicates ? 1 : 0,
+            s_logging ? 1 : 0, s_pitch ? 1 : 0);
     fclose(f);
 }
 
 static void load_scan_combo(void) {
     std::string combo = kDefaultScanCombo;
-    safir_anki_settings_default(&s_anki);
     FILE *f = fopen(kConfigPath, "r");
     if (f) {
         char line[128];
@@ -1447,15 +1421,25 @@ static void load_scan_combo(void) {
             if (key == "scan_combo" && !val.empty()) combo = val;
             if (key == "save_scans") s_save_scans = (val == "1" || val == "on" || val == "true");
             if (key == "instant_scan") s_instant = (val == "1" || val == "on" || val == "true");
+            if (key == "text_direction" || key == "tategaki")
+                s_tategaki = (val == "tate" || val == "tategaki" || val == "vertical" || val == "1" || val == "on" || val == "true");
+            if (key == "vertical") s_tategaki = !(val == "0" || val == "off" || val == "false");
+            if (key == "tate_model")
+                s_tate_model_off = (val == "off" || val == "0" || val == "none" || val == "splice");
             if (key == "anki_host") snprintf(s_anki.host, sizeof(s_anki.host), "%s", val.c_str());
             if (key == "anki_deck" && !val.empty()) snprintf(s_anki.deck, sizeof(s_anki.deck), "%s", val.c_str());
             if (key == "anki_model" && !val.empty()) snprintf(s_anki.model, sizeof(s_anki.model), "%s", val.c_str());
             if (key == "anki_front" && !val.empty()) snprintf(s_anki.front, sizeof(s_anki.front), "%s", val.c_str());
             if (key == "anki_back" && !val.empty()) snprintf(s_anki.back, sizeof(s_anki.back), "%s", val.c_str());
             if (key == "anki_key") snprintf(s_anki.key, sizeof(s_anki.key), "%s", val.c_str());
+            if (key == "anki_audio") s_anki.audio = !(val == "0" || val == "off" || val == "false");
+            if (key == "anki_check_duplicates") s_anki.check_duplicates = !(val == "0" || val == "off" || val == "false");
+            if (key == "logging") s_logging = !(val == "0" || val == "off" || val == "false");
+            if (key == "pitch_accent") s_pitch = (val == "1" || val == "true" || val == "on");
             if (key == "ocr_model") {
                 s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : OCR_MODEL_AUTO;
             }
+            if (key == "dictionary" || key == "dict_source") s_dict_source = dict_source_parse(val);
             if (key == "share_popup_memory") s_share_fb = s_share_fb_cfg = (val == "1" || val == "on" || val == "true");
             if (key == "line_finder") s_use_spotter = (val != "classic");
             if (key == "touch_scan") tsl::cfg::twoFingerLaunch = !(val == "0" || val == "off" || val == "false");
@@ -1474,7 +1458,14 @@ static void load_scan_combo(void) {
         keys = tsl::hlp::comboStringToKeys(combo);
     }
     tsl::cfg::extraLaunchCombo = keys;
+    tsl::cfg::extraLaunchCombo2 = HidNpadButton_L | HidNpadButton_R; /* L+R shoulders always also opens/hides (used from the backlog screen) */
     copy_utf8_trunc(s_scan_combo_name, sizeof(s_scan_combo_name), combo.c_str());
+    safir_ocr_vocr_set_text_direction(s_tategaki ? SAFIR_TEXT_TATE : SAFIR_TEXT_YOKO);
+    /* Kiku by model name before its field list is fetched (the list confirms or
+       corrects this in anki_poll): sending Basic Front/Back fields to a Kiku note
+       type creates an empty note on AnkiconnectAndroid. */
+    s_anki_is_kiku = strstr(s_anki.model, "Kiku") != nullptr;
+    s_dir_changed = false;
 }
 
 /* First-start tutorial. It shows until the user finishes or skips it; then a marker file
@@ -1517,23 +1508,29 @@ static std::string tutorial_body(int page) {
                  s_scan_combo_name, s_scan_combo_name);
         break;
     case 1:
-        snprintf(buf, sizeof(buf),
-                 ": previous/next word.\n"
-                 ": previous/next line.\n"
-                 "Touch a word to select it.\n"
-                 ": open or close the dictionary popup.");
+        if (s_tategaki)
+            snprintf(buf, sizeof(buf),
+                     ": previous/next word (down a column).\n"
+                     ": previous/next column.\n"
+                     "Touch a word to select it.\n"
+                     ": open or close the dictionary popup.");
+        else
+            snprintf(buf, sizeof(buf),
+                     ": previous/next word.\n"
+                     ": previous/next line.\n"
+                     "Touch a word to select it.\n"
+                     ": open or close the dictionary popup.");
         break;
     case 2:
         snprintf(buf, sizeof(buf),
                  " or right stick left/right: previous/next dictionary entry.\n"
                  " or right stick up/down: scroll the meanings.\n"
-                 "Tap the popup: next entry.\n"
-                 ": add the word to Anki.");
+                 "Tap the popup: next entry.\n");
         break;
     default:
         snprintf(buf, sizeof(buf),
                  ": scan the screen again.\n"
-                 ": settings (OCR model, textbox region, Anki PC).\n"
+                 ": settings (OCR model, text direction, textbox region).\n"
                  ": close the popup, or go back to the game.\n"
                  ": unload Safir.");
         break;
@@ -1575,6 +1572,9 @@ static bool s_scan_on_show = true;
 /* Every dictionary entry for the selected word (safir_dict_lookup_all), read on selection. */
 struct EntryView {
     std::string headword, reading, rule, gloss, surface;
+    uint16_t pitch_mask = 0;
+    uint16_t freq_rank = 0;
+    uint16_t pos_mask = 0;
 };
 static std::vector<EntryView> s_entries;
 static int s_entry = 0;           /* entry shown */
@@ -1613,7 +1613,8 @@ static void load_entries(int word) {
         memcpy(piece.chars, &line.chars[w.char_start], piece.char_count * sizeof(SafirCharBox));
         char surface[SAFIR_MAX_CHARS_PER_LINE * 4 + 1];
         safir_text_line_to_utf8(&piece, surface, sizeof(surface));
-        s_entries.push_back({ hw, strcmp(rd, hw) == 0 ? std::string() : std::string(rd), matches[i].rule, gloss, surface });
+        s_entries.push_back({ hw, strcmp(rd, hw) == 0 ? std::string() : std::string(rd), matches[i].rule, gloss, surface,
+                              matches[i].pitch_mask, matches[i].freq_rank, matches[i].pos_mask });
     }
 }
 
@@ -1626,7 +1627,8 @@ static void select_word(int idx) {
     s_scroll = 0;
 }
 
-/* Nearest word on the previous (dir -1) / next (dir +1) line, by horizontal centre. */
+/* Nearest word on the previous (dir -1) / next (dir +1) line, by horizontal centre
+ * (tate: by vertical centre on the next column, which is line+1 in right-to-left order). */
 static void select_line(int dir) {
     if (s_sel < 0) { select_word(0); return; }
     const ScanWord &cur = s_scan_words[s_sel];
@@ -1637,41 +1639,17 @@ static void select_line(int dir) {
         if (dir < 0 && l < (int)cur.line && (target_line < 0 || l > target_line)) target_line = l;
     }
     if (target_line < 0) return;
-    s32 cx = (cur.x0 + cur.x1) / 2;
+    const bool vert = scan_vertical();
+    s32 cc = vert ? (cur.y0 + cur.y1) / 2 : (cur.x0 + cur.x1) / 2;
     int best = -1;
     s32 best_d = INT32_MAX;
     for (size_t i = 0; i < s_scan_words.size(); ++i) {
         const ScanWord &w = s_scan_words[i];
         if ((int)w.line != target_line) continue;
-        s32 d = std::abs((w.x0 + w.x1) / 2 - cx);
+        s32 d = std::abs((vert ? (w.y0 + w.y1) / 2 : (w.x0 + w.x1) / 2) - cc);
         if (d < best_d) { best_d = d; best = (int)i; }
     }
     if (best >= 0) select_word(best);
-}
-
-/* Minus in the popup: the shown entry as a card, sent on the Anki thread. */
-static void add_to_anki(void) {
-    if (!s_anki.host[0]) {
-        set_pill("Anki: no PC yet.  settings > Anki PC");
-        return;
-    }
-    if (s_anki_job != ANKI_IDLE) {
-        set_pill("Anki: busy...");
-        return;
-    }
-    const ScanWord &w = s_scan_words[s_sel];
-    const EntryView &e = s_entries[s_entry];
-    const std::vector<uint32_t> *line = w.line < s_scan_lines.size() ? &s_scan_lines[w.line] : nullptr;
-    char source[32];
-    snprintf(source, sizeof(source), "%016llX", (unsigned long long)s_title_id);
-    safir_anki_card(e.headword.c_str(), e.reading.c_str(), e.gloss.c_str(), line ? line->data() : nullptr,
-                    line ? line->size() : 0, w.char_start, w.char_count, s_title_id ? source : "", s_anki_front,
-                    sizeof(s_anki_front), s_anki_back, sizeof(s_anki_back));
-    if (safir_anki_add_note_request(&s_anki, s_anki_front, s_anki_back, s_anki_req, sizeof(s_anki_req)) == 0) {
-        set_pill("Anki: the card is too long.");
-        return;
-    }
-    if (anki_start(ANKI_SEND)) set_pill("Anki: sending %s...", e.headword.c_str());
 }
 
 static void step_entry(int dir) {
@@ -1679,6 +1657,460 @@ static void step_entry(int dir) {
     int n = (int)s_entries.size();
     s_entry = ((s_entry + dir) % n + n) % n;
     s_scroll = 0;
+}
+
+/* ---- Anki (AnkiConnect-compatible server: PC add-on or AnkiconnectAndroid): one job at a
+ * time on its own thread, because sockets block for seconds. Buffers are static (about
+ * 35 KB); the sockets open per job. Minus in the popup sends the shown entry. */
+static char s_anki_front[512], s_anki_back[4096];
+static char s_anki_req[16384], s_anki_http[24576], s_anki_resp[4096]; /* http holds the largest request + headers */
+static char s_anki_decks[16][64];
+static int s_anki_decks_n = -1;
+static char s_anki_models[16][64];
+static int s_anki_models_n = -1;
+static char s_anki_fields[24][64]; /* Kiku alone has 23 fields: 8 truncated Sentence away and Kiku went undetected */
+static int s_anki_fields_n = -1;
+static char s_anki_job_model[64];
+enum AnkiJob { ANKI_IDLE, ANKI_SEND, ANKI_LISTS, ANKI_FIELDS };
+static AnkiJob s_anki_job = ANKI_IDLE;
+static Thread s_anki_thread;
+static bool s_anki_thread_live = false;
+static std::atomic<bool> s_anki_done{ false };
+static char s_anki_msg[160];
+static char s_anki_job_host[48];
+static char s_anki_log[160]; /* written by the Anki thread, logged by anki_poll (main thread) */
+/* The SEND job's card, copied at Minus-press (the thread reads these, the UI writes them
+ * only while no job runs). */
+static bool s_anki_job_kiku = false;
+static char s_anki_job_front[512], s_anki_job_back[4096];
+static char s_anki_job_term[128], s_anki_job_reading[128];
+static char s_anki_job_gloss[1536], s_anki_job_sentence[2048];
+static char s_anki_job_pos[256], s_anki_job_cat[64], s_anki_job_freq[16], s_anki_job_misc[32];
+static uint16_t s_anki_job_pos_mask = 0;
+static char s_anki_job_audio[96];
+
+/* One POST; HTTP status (0: no connection) and the body. */
+static int anki_post(const char *host, const char *json, const char **body, size_t *body_len, int timeout_ms) {
+    *body = "";
+    *body_len = 0;
+    const size_t n = safir_anki_http_post(host, SAFIR_ANKI_PORT, json, s_anki_http, sizeof(s_anki_http));
+    if (n == 0) return 0;
+    const int got = safir_net_post(host, SAFIR_ANKI_PORT, s_anki_http, n, s_anki_resp, sizeof(s_anki_resp), timeout_ms);
+    if (got <= 0) return 0;
+    return safir_anki_http_status(s_anki_resp, (size_t)got, body, body_len);
+}
+
+/* Word audio from the server's local-audio endpoint (AnkiconnectAndroid's android.db),
+ * in two HTTP steps: GET /localaudio/get/ returns a JSON source list, the first entry's
+ * URL (rewritten from localhost to this server's address) serves the audio file itself.
+ * The bytes are storeMediaFile'd into the collection; the returned filename stays in
+ * s_anki_job_audio. False (no audio) when the endpoint has nothing for this word.
+ * Buffers are staged freed (download -> encode -> download freed -> request) so the
+ * peak heap is ~512 KB, and s_anki_log records each stage for the events log. */
+static bool anki_fetch_audio(void) {
+    s_anki_job_audio[0] = '\0';
+    s_anki_log[0] = '\0';
+    char req[1024];
+    const size_t rn = safir_anki_localaudio_request(s_anki_job_host, SAFIR_ANKI_PORT, s_anki_job_term,
+                                                    s_anki_job_reading, s_anki.key, req, sizeof(req));
+    if (!rn) return false;
+    /* Step 1: the sources list (small JSON) into the shared reply buffer. */
+    const int got = safir_net_post(s_anki_job_host, SAFIR_ANKI_PORT, req, rn, s_anki_resp, sizeof(s_anki_resp), 4000);
+    const char *body = nullptr;
+    size_t blen = 0;
+    const int st = got > 0 ? safir_anki_http_status(s_anki_resp, (size_t)got, &body, &blen) : 0;
+    char url[1024];
+    if (!safir_anki_parse_first_audio_url(st, body, blen, url, sizeof(url))) {
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: no sources (http %d, %zu bytes)", st, blen);
+        return false;
+    }
+    char aurl[1024];
+    if (!safir_anki_rewrite_audio_url(url, s_anki_job_host, SAFIR_ANKI_PORT, aurl, sizeof(aurl))) {
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: bad file url %.40s", url);
+        return false;
+    }
+    const char *path = strstr(aurl, "://");
+    path = path ? strchr(path + 3, '/') : nullptr;
+    if (!path) return false;
+    const int rw = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", path,
+                            s_anki_job_host, SAFIR_ANKI_PORT);
+    if (rw < 0 || (size_t)rw >= sizeof(req)) return false;
+    /* File extension from the URL path, for the stored filename and the signature check. */
+    const char *ext = "mp3";
+    if (const char *dot = strrchr(path, '.')) {
+        if (strncmp(dot, ".aac", 4) == 0) ext = "aac";
+        else if (strncmp(dot, ".m4a", 4) == 0) ext = "m4a";
+        else if (strncmp(dot, ".ogg", 4) == 0 || strncmp(dot, ".oga", 4) == 0 || strncmp(dot, ".opus", 5) == 0) ext = "ogg";
+        else if (strncmp(dot, ".flac", 5) == 0) ext = "flac";
+        else if (strncmp(dot, ".wav", 4) == 0) ext = "wav";
+    }
+    /* Step 2: the audio file itself. Start with a modest buffer (a fixed 192 KB malloc
+     * failed on device with 208 KB free -- heap fragmentation and neighbours matter);
+     * if the response was truncated, re-download into an exact-size allocation sized
+     * from its Content-Length header. */
+    size_t kAudioCap = 128 * 1024;
+    uint8_t *resp = (uint8_t *)malloc(kAudioCap);
+    if (!resp) {
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: no heap (%zu KB free)", largest_free_block() / 1024);
+        return false;
+    }
+    int got2 = safir_net_post(s_anki_job_host, SAFIR_ANKI_PORT, req, (size_t)rw, (char *)resp, kAudioCap, 4000);
+    const char *abyte = nullptr;
+    size_t alen = 0;
+    int ast = got2 > 0 ? safir_anki_http_status((const char *)resp, (size_t)got2, &abyte, &alen) : 0;
+    if (ast == 200) {
+        /* Content-Length vs bytes received: truncated download -> exact-size retry. */
+        size_t clen = 0;
+        const char *hdr_end = strstr((const char *)resp, "\r\n\r\n");
+        if (hdr_end) {
+            for (const char *h = (const char *)resp; h + 15 < hdr_end; ++h) {
+                const char *want = "Content-Length:";
+                size_t k = 0;
+                while (k < 15 && tolower((unsigned char)h[k]) == tolower((unsigned char)want[k])) ++k;
+                if (k == 15) {
+                    clen = (size_t)strtoull(h + 15, nullptr, 10);
+                    break;
+                }
+            }
+        }
+        if (clen > alen && clen <= 512 * 1024) {
+            free(resp);
+            resp = (uint8_t *)malloc(clen + 8192);
+            if (!resp) {
+                snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: no heap for %zu KB file (%zu KB free)",
+                         clen / 1024, largest_free_block() / 1024);
+                return false;
+            }
+            got2 = safir_net_post(s_anki_job_host, SAFIR_ANKI_PORT, req, (size_t)rw, (char *)resp, clen + 8192, 4000);
+            ast = got2 > 0 ? safir_anki_http_status((const char *)resp, (size_t)got2, &abyte, &alen) : 0;
+        }
+    }
+    const bool is_audio = ast == 200 && alen >= 4 &&
+                          (memcmp(abyte, "ID3", 3) == 0 || memcmp(abyte, "OggS", 4) == 0 ||
+                           memcmp(abyte, "fLaC", 4) == 0 || memcmp(abyte, "RIFF", 4) == 0 ||
+                           memcmp(abyte, "ADIF", 4) == 0 ||
+                           (((unsigned char)abyte[0] == 0xFF) && (((unsigned char)abyte[1] & 0xE0) == 0xE0)));
+    if (!is_audio) {
+        unsigned b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if (abyte && alen >= 4) {
+            b0 = (unsigned char)abyte[0];
+            b1 = (unsigned char)abyte[1];
+            b2 = (unsigned char)abyte[2];
+            b3 = (unsigned char)abyte[3];
+        }
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: file http %d, %zu bytes, first %02x%02x%02x%02x", ast,
+                 alen, b0, b1, b2, b3);
+        free(resp);
+        return false;
+    }
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s_anki_job_term; *p; ++p) h = (h ^ *p) * 16777619u;
+    for (const unsigned char *p = (const unsigned char *)s_anki_job_reading; *p; ++p) h = (h ^ *p) * 16777619u;
+    char fname[64];
+    snprintf(fname, sizeof(fname), "safir_%08x.%s", h, ext);
+    const size_t b64cap = ((alen + 2) / 3) * 4 + 1;
+    char *b64 = (char *)malloc(b64cap);
+    if (!b64) {
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: no heap for base64 (%zu KB free)",
+                 largest_free_block() / 1024);
+        free(resp);
+        return false;
+    }
+    const bool enc_ok = safir_anki_base64((const uint8_t *)abyte, alen, b64, b64cap) != 0;
+    free(resp); /* staged: the request buffer below replaces it */
+    resp = nullptr;
+    /* The JSON body is built past a 512-byte header reserve, then the HTTP POST headers
+     * are written in front of it (sending the bare JSON got HTTP 400 from the server). */
+    char *sreq = enc_ok ? (char *)malloc(b64cap + 1024) : nullptr;
+    bool stored = false;
+    int rst = 0;
+    if (sreq) {
+        const size_t sn = safir_anki_store_media_request(&s_anki, fname, b64, strlen(b64), sreq + 512, b64cap + 512);
+        int hlen = 0;
+        if (sn)
+            hlen = snprintf(sreq, 512,
+                            "POST / HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\n"
+                            "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                            s_anki_job_host, SAFIR_ANKI_PORT, sn);
+        if (sn && hlen > 0 && hlen < 512) {
+            memmove(sreq + hlen, sreq + 512, sn);
+            const int got3 = safir_net_post(s_anki_job_host, SAFIR_ANKI_PORT, sreq, (size_t)hlen + sn, s_anki_resp,
+                                            sizeof(s_anki_resp), 6000);
+            const char *rbody = nullptr;
+            size_t rblen = 0;
+            rst = got3 > 0 ? safir_anki_http_status(s_anki_resp, (size_t)got3, &rbody, &rblen) : 0;
+            stored = safir_anki_parse_result_string(rst, rbody, rblen, s_anki_job_audio, sizeof(s_anki_job_audio));
+            if (!stored && rbody && rblen)
+                snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: store http %d: %.*s", rst,
+                         (int)std::min<size_t>(rblen, 80), rbody);
+        }
+    }
+    if (!stored && !s_anki_log[0])
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: store http %d (%zu KB free)", rst,
+                 largest_free_block() / 1024);
+    free(b64);
+    free(sreq);
+    return stored;
+}
+
+static void anki_thread(void *) {
+    if (safir_net_wifi() == 0) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: no network. Connect the Switch to Wi-Fi.");
+        s_anki_done = true;
+        return;
+    }
+    char diag[96];
+    const size_t free_kb = largest_free_block() / 1024;
+    const uint32_t nrc = safir_net_open(diag, sizeof(diag));
+    if (nrc != 0) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: network did not start (%04u-%04u)", 2000u + R_MODULE(nrc),
+                 R_DESCRIPTION(nrc));
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki: socketInitialize failed, %zu KB free: %s", free_kb, diag);
+        s_anki_done = true;
+        return;
+    }
+    const char *body;
+    size_t blen;
+    if (s_anki_job == ANKI_SEND) {
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki send: kiku=%d model=%s deck=%s audio=%d term=%s",
+                 s_anki_job_kiku ? 1 : 0, s_anki.model, s_anki.deck, s_anki.audio ? 1 : 0, s_anki_job_term);
+        /* Duplicate check by expression only, BEFORE the audio fetch (a duplicate then
+         * costs one small POST instead of the whole audio pipeline). Fail open: any
+         * error/unknown reply proceeds with the send exactly as without the check. */
+        if (s_anki.check_duplicates) {
+            const char *ff = s_anki_job_kiku ? "Expression" : s_anki.front;
+            const char *fv = s_anki_job_kiku ? s_anki_job_term : s_anki_job_front;
+            const size_t cn = safir_anki_can_add_request(&s_anki, ff, fv, s_anki_req, sizeof(s_anki_req));
+            if (cn) {
+                const int cst = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 1500);
+                const int can = safir_anki_parse_can_add(cst, body, blen);
+                snprintf(s_anki_log, sizeof(s_anki_log), "anki dupe check: %s -> %d (http %d)", s_anki_job_term,
+                         can, cst);
+                if (can == 0) {
+                    snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: %s already exists — not sent.",
+                             s_anki_job_term);
+                    safir_net_close();
+                    s_anki_done = true;
+                    return;
+                }
+            }
+        }
+        /* Send the note first (no audio) so the card appears immediately even if the
+         * tablet is slow/dozed; then fetch audio and attach it with updateNoteFields. */
+        const auto build_req = [&](bool create_deck, bool with_audio) {
+            if (s_anki_job_kiku) {
+                const SafirAnkiKikuFields f = { s_anki_job_term, s_anki_job_reading,
+                                                s_anki_job_gloss,
+                                                s_anki_job_sentence[0] ? s_anki_job_sentence : nullptr,
+                                                s_anki_job_pos, s_anki_job_cat, s_anki_job_freq, s_anki_job_freq,
+                                                s_anki_job_misc, (with_audio && s_anki_job_audio[0]) ? s_anki_job_audio : nullptr,
+                                                s_anki_job_pos_mask };
+                return safir_anki_add_note_kiku_request2(&s_anki, &f, s_anki_req, sizeof(s_anki_req), create_deck) != 0;
+            }
+            return safir_anki_add_note_request2(&s_anki, s_anki_job_front, s_anki_job_back, s_anki_req,
+                                                sizeof(s_anki_req), create_deck) != 0;
+        };
+        if (!build_req(true, false)) {
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: the card is too long.");
+            safir_net_close();
+            s_anki_done = true;
+            return;
+        }
+        if (!s_anki_log[0])
+            snprintf(s_anki_log, sizeof(s_anki_log), "anki send: kiku=%d req=%zu bytes term=%s",
+                     s_anki_job_kiku ? 1 : 0, strlen(s_anki_req), s_anki_job_term);
+        int st = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 4000);
+        char note_id[32] = {};
+        safir_anki_parse_note_id(st, body, blen, note_id, sizeof(note_id));
+        safir_anki_reply_message(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
+        if (strstr(s_anki_msg, "Unsupported action") != nullptr && build_req(false, false)) {
+            /* AnkiconnectAndroid has no createDeck action: it rejects the whole multi
+             * call. Retry as a plain addNote (the deck must exist there, or the server
+             * creates it like desktop AnkiConnect does). One retry only. */
+            st = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 4000);
+            note_id[0] = '\0';
+            safir_anki_parse_note_id(st, body, blen, note_id, sizeof(note_id));
+            safir_anki_reply_message(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
+        }
+        if (s_anki_job_kiku && s_anki.audio && strstr(s_anki_msg, "Added") != nullptr && note_id[0]) {
+            bool audio_failed = !anki_fetch_audio();
+            if (!audio_failed && s_anki_job_audio[0]) {
+                char snd[160];
+                snprintf(snd, sizeof(snd), "[sound:%s]", s_anki_job_audio);
+                const size_t un = safir_anki_update_note_field_request(&s_anki, note_id, "ExpressionAudio", snd,
+                                                                       s_anki_req, sizeof(s_anki_req));
+                if (un) {
+                    const char *ubody = nullptr;
+                    size_t ublen = 0;
+                    const int ust = anki_post(s_anki_job_host, s_anki_req, &ubody, &ublen, 6000);
+                    /* Best-effort: if update failed, the note is still there (just no audio). */
+                    const bool uerr = (ust != 200) || (ubody && strstr(ubody, "\"error\":null") == nullptr && strstr(ubody, "\"error\"") != nullptr);
+                    if (uerr) {
+                        snprintf(s_anki_log, sizeof(s_anki_log), "anki audio: note added but update http %d", ust);
+                        audio_failed = true;
+                    }
+                } else {
+                    audio_failed = true;
+                }
+            } else {
+                audio_failed = true;
+            }
+            if (audio_failed)
+                snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: added (no audio)");
+        }
+    } else if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) {
+        static char req[256];
+        int st = 0;
+        if (s_anki_job == ANKI_LISTS) {
+            s_anki_decks_n = s_anki_models_n = -1;
+            if (safir_anki_list_request(&s_anki, "deckNames", nullptr, req, sizeof(req))) {
+                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
+                s_anki_decks_n = safir_anki_parse_names(st, body, blen, s_anki_decks, 16);
+            }
+            if (s_anki_decks_n >= 0 && safir_anki_list_request(&s_anki, "modelNames", nullptr, req, sizeof(req))) {
+                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
+                s_anki_models_n = safir_anki_parse_names(st, body, blen, s_anki_models, 16);
+            }
+        }
+        s_anki_fields_n = -1;
+        if ((s_anki_job == ANKI_FIELDS || s_anki_models_n >= 0) &&
+            safir_anki_list_request(&s_anki, "modelFieldNames", s_anki_job_model, req, sizeof(req))) {
+            st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
+            s_anki_fields_n = safir_anki_parse_names(st, body, blen, s_anki_fields, 24);
+        }
+        if (st == 0)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "No answer from Anki at %s. Is Anki open?", s_anki_job_host);
+        else if (s_anki_job == ANKI_LISTS && (s_anki_decks_n < 0 || s_anki_models_n < 0))
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki did not list its decks (HTTP %d). Wrong key?", st);
+        else if (s_anki_fields_n < 2)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Note type \"%s\" needs two fields.", s_anki_job_model);
+        else if (s_anki_job == ANKI_LISTS)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: %d decks, %d note types. \uE07B\uE07C picks.", s_anki_decks_n,
+                     s_anki_models_n);
+        else
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Fields: %s / %s", s_anki_fields[0], s_anki_fields[1]);
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki lists: decks %d, note types %d, fields of \"%s\" %d (HTTP %d)",
+                 s_anki_decks_n, s_anki_models_n, s_anki_job_model, s_anki_fields_n, st);
+    }
+    safir_net_close();
+    s_anki_done = true;
+}
+
+static void anki_join(void) {
+    if (!s_anki_thread_live) return;
+    threadWaitForExit(&s_anki_thread);
+    threadClose(&s_anki_thread);
+    s_anki_thread_live = false;
+}
+
+static bool anki_start(AnkiJob job) {
+    if (s_anki_job != ANKI_IDLE) return false;
+    anki_join();
+    s_anki_job = job;
+    s_anki_done = false;
+    s_anki_log[0] = '\0';
+    snprintf(s_anki_job_host, sizeof(s_anki_job_host), "%s", s_anki.host);
+    snprintf(s_anki_job_model, sizeof(s_anki_job_model), "%s", s_anki.model);
+    Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, 0x8000, 0x3B, -2);
+    if (R_FAILED(rc)) {
+        s_anki_job = ANKI_IDLE;
+        return false;
+    }
+    rc = threadStart(&s_anki_thread);
+    if (R_FAILED(rc)) {
+        threadClose(&s_anki_thread);
+        s_anki_job = ANKI_IDLE;
+        return false;
+    }
+    s_anki_thread_live = true;
+    return true;
+}
+
+static bool anki_poll(char *note, size_t note_cap) {
+    if (s_anki_job == ANKI_IDLE || !s_anki_done.load()) return false;
+    anki_join();
+    const AnkiJob job = s_anki_job;
+    s_anki_job = ANKI_IDLE;
+    if (s_anki_log[0]) evlog("%s", s_anki_log);
+    evlog("anki: %s", s_anki_msg);
+    if ((job == ANKI_LISTS || job == ANKI_FIELDS) && s_anki_fields_n >= 2 &&
+        strcmp(s_anki_job_model, s_anki.model) == 0) {
+        /* The chosen note type's first two fields (the Basic card) and whether it is Kiku's. */
+        snprintf(s_anki.front, sizeof(s_anki.front), "%s", s_anki_fields[0]);
+        snprintf(s_anki.back, sizeof(s_anki.back), "%s", s_anki_fields[1]);
+        /* Kiku's signature fields: Expression plus Sentence or ExpressionReading
+           (Sentence is field #9 of 23, beyond any small sample of the list). */
+        s_anki_is_kiku = false;
+        bool has_expr = false, has_sig = false;
+        for (int i = 0; i < s_anki_fields_n; ++i) {
+            if (strcmp(s_anki_fields[i], "Expression") == 0) has_expr = true;
+            if (strcmp(s_anki_fields[i], "Sentence") == 0 || strcmp(s_anki_fields[i], "ExpressionReading") == 0)
+                has_sig = true;
+        }
+        s_anki_is_kiku = has_expr && has_sig;
+    }
+    snprintf(note, note_cap, "%s", s_anki_msg);
+    return true;
+}
+
+/* Minus in the popup: the shown entry as a card, sent on the Anki thread. */
+static void add_to_anki(void) {
+    if (!s_anki.host[0]) {
+        set_pill("Anki: no tablet set. config.ini anki_host=");
+        return;
+    }
+    if (s_anki_job != ANKI_IDLE) {
+        set_pill("Anki: busy...");
+        return;
+    }
+    /* Never send blind: without the note type's field list the Basic defaults (Front/Back)
+     * may not exist in the chosen model -- desktop AnkiConnect errors on that, but
+     * AnkiconnectAndroid silently creates an empty note. Load the fields first (the
+     * model-name heuristic below covers the Kiku case before the list arrives). */
+    if (!s_anki_is_kiku && s_anki_fields_n < 0 && !s_anki_fields_asked) {
+        s_anki_fields_asked = true;
+        if (anki_start(ANKI_FIELDS)) {
+            set_pill("Anki: reading note fields, try Minus again...");
+            return;
+        }
+    }
+    if (s_sel < 0 || s_sel >= (int)s_scan_words.size() || s_entry < 0 || s_entry >= (int)s_entries.size()) return;
+    const ScanWord &w = s_scan_words[s_sel];
+    const EntryView &e = s_entries[s_entry];
+    const std::vector<uint32_t> *line = w.line < s_scan_lines.size() ? &s_scan_lines[w.line] : nullptr;
+    char source[32];
+    snprintf(source, sizeof(source), "%016llX", (unsigned long long)s_title_id);
+    const char *reading = e.reading.empty() ? e.headword.c_str() : e.reading.c_str();
+    s_anki_job_kiku = s_anki_is_kiku;
+    snprintf(s_anki_job_term, sizeof(s_anki_job_term), "%s", e.headword.c_str());
+    snprintf(s_anki_job_reading, sizeof(s_anki_job_reading), "%s", reading);
+    if (s_anki_job_kiku) {
+        snprintf(s_anki_job_gloss, sizeof(s_anki_job_gloss), "%s", e.gloss.c_str());
+        s_anki_job_sentence[0] = '\0';
+        if (line)
+            safir_anki_sentence_html(line->data(), line->size(), w.char_start, w.char_count, s_anki_job_sentence,
+                                     sizeof(s_anki_job_sentence));
+        safir_anki_pitch_fields(e.pitch_mask, reading, s_anki_job_pos, sizeof(s_anki_job_pos), s_anki_job_cat,
+                                sizeof(s_anki_job_cat));
+        s_anki_job_pos_mask = e.pos_mask;
+        uint32_t fr = e.freq_rank >= 32768 ? (uint32_t)e.freq_rank - 32768u : e.freq_rank;
+        if (fr > 0 && fr < 32768)
+            snprintf(s_anki_job_freq, sizeof(s_anki_job_freq), "%u", (unsigned)fr);
+        else
+            s_anki_job_freq[0] = '\0';
+        snprintf(s_anki_job_misc, sizeof(s_anki_job_misc), "%s", s_title_id ? source : "");
+        s_anki_job_audio[0] = '\0';
+    } else {
+        if (!safir_anki_card(e.headword.c_str(), e.reading.c_str(), e.gloss.c_str(), line ? line->data() : nullptr,
+                             line ? line->size() : 0, w.char_start, w.char_count, s_title_id ? source : "",
+                             s_anki_front, sizeof(s_anki_front), s_anki_back, sizeof(s_anki_back))) {
+            set_pill("Anki: the card is too long.");
+            return;
+        }
+        snprintf(s_anki_job_front, sizeof(s_anki_job_front), "%s", s_anki_front);
+        snprintf(s_anki_job_back, sizeof(s_anki_job_back), "%s", s_anki_back);
+    }
+    if (anki_start(ANKI_SEND)) set_pill("Anki: sending %s...", e.headword.c_str());
 }
 
 static size_t utf8_len(unsigned char c) {
@@ -1766,6 +2198,8 @@ static std::vector<std::string> wrap_measured(tsl::gfx::Renderer *r, const std::
 struct PopupLayout {
     int word = -2, entry = -2, width = 0;
     std::vector<std::string> gloss;
+    char pitch[64] = {}; /* accent string from EntryView::pitch_mask (see safir_pitch.h) */
+    int accent = 0, accents = 0; /* >1 only with an SP02 index; mask-derived data has exactly 1 */
     bool has_rule = false;
 };
 static PopupLayout s_layout;
@@ -1798,7 +2232,9 @@ static bool move_layer(tsl::gfx::Renderer *r, s32 x, s32 y) {
 }
 
 /* The text block a word belongs to: its line plus the lines directly above and below it
- * (overlapping horizontally, at most about one line apart). The popup goes outside it. */
+ * (overlapping horizontally, at most about one line apart). The popup goes outside it.
+ * Tategaki transpose: its column plus the columns directly left/right of it
+ * (overlapping vertically, at most about one column apart). */
 static void word_text_block(const ScanWord &w, s32 *bx0, s32 *by0, s32 *bx1, s32 *by1) {
     *bx0 = w.x0; *by0 = w.y0; *bx1 = w.x1; *by1 = w.y1;
     if (w.line < s_line_box_n) {
@@ -1813,10 +2249,19 @@ static void word_text_block(const ScanWord &w, s32 *bx0, s32 *by0, s32 *bx1, s32
             const s32 *l = s_line_box[k];
             if (l[2] == 0) continue;                                                      /* empty line */
             if (l[0] >= *bx0 && l[1] >= *by0 && l[2] <= *bx1 && l[3] <= *by1) continue; /* inside */
-            const s32 lh = std::max<s32>(8, l[3] - l[1]);
-            bool over_x = l[0] < *bx1 && l[2] > *bx0;
-            bool near_y = l[1] <= *by1 + lh && l[3] >= *by0 - lh;
-            if (over_x && near_y) {
+            bool joins;
+            if (scan_vertical()) {
+                const s32 cw = std::max<s32>(8, l[2] - l[0]); /* column width = glyph size */
+                bool over_y = l[1] < *by1 && l[3] > *by0;
+                bool near_x = l[0] <= *bx1 + cw && l[2] >= *bx0 - cw;
+                joins = over_y && near_x;
+            } else {
+                const s32 lh = std::max<s32>(8, l[3] - l[1]);
+                bool over_x = l[0] < *bx1 && l[2] > *bx0;
+                bool near_y = l[1] <= *by1 + lh && l[3] >= *by0 - lh;
+                joins = over_x && near_y;
+            }
+            if (joins) {
                 *bx0 = std::min(*bx0, l[0]); *by0 = std::min(*by0, l[1]);
                 *bx1 = std::max(*bx1, l[2]); *by1 = std::max(*by1, l[3]);
                 grew = true;
@@ -1843,13 +2288,17 @@ enum SettingRow {
     SET_AUTO_BOX,    /* find the textbox on this screen */
     SET_EDIT_BOX,    /* draw it by hand */
     SET_GAME_RESET,  /* forget this game's textbox */
+    SET_TEXT_DIR,    /* yoko (horizontal) vs tate (vertical) */
+    SET_TATE_MODEL,  /* vertical engine for tate (auto) vs the splice (off) */
+    SET_DICT,        /* JMdict / Kotonohate EN / Kotonohate JP (terms) */
     SET_INSTANT,
     SET_OCR_MODEL,
+    SET_ANKI_HOST,   /* tablet address from config.ini (info + list refresh) */
+    SET_ANKI_DECK,
+    SET_ANKI_MODEL,
     SET_TOUCH_SCAN,
     SET_SAVE_SCANS,
-    SET_ANKI,        /* the PC with AnkiConnect */
-    SET_ANKI_DECK,   /* picked from Anki's own list */
-    SET_ANKI_MODEL,  /* note type; its first two fields get the card */
+    SET_PITCH,
     SET_ROWS
 };
 
@@ -1921,6 +2370,21 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Reset this game (full screen again)");
         snprintf(value, vcap, "%s", game_has_region() ? "A" : "-");
         break;
+    case SET_TEXT_DIR:
+        snprintf(label, lcap, "Text direction");
+        snprintf(value, vcap, "%s", s_tategaki ? "Tate (vertical)" : "Yoko (horizontal)");
+        break;
+    case SET_TATE_MODEL:
+        snprintf(label, lcap, "Vertical model (tate)");
+        if (s_tate_model_off) snprintf(value, vcap, "Off (splice)");
+        else if (s_switch_ocr && safir_ocr_vocr_vertical_loaded(s_switch_ocr)) snprintf(value, vcap, "Auto (loaded)");
+        else if (s_vertical_model_path[0]) snprintf(value, vcap, "Auto (loads in tate)");
+        else snprintf(value, vcap, "Auto (no file)");
+        break;
+    case SET_DICT:
+        snprintf(label, lcap, "Dictionary (terms)");
+        snprintf(value, vcap, "%s", dict_source_label(s_dict_source));
+        break;
     case SET_INSTANT:
         snprintf(label, lcap, "Instant scan (reads new text in the background)");
         snprintf(value, vcap, "%s", s_instant ? "On" : "Off");
@@ -1928,6 +2392,20 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
     case SET_OCR_MODEL:
         snprintf(label, lcap, "OCR model (after restart)");
         snprintf(value, vcap, "%s", s_ocr_model_pref == OCR_MODEL_SMALL ? "Small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "Normal" : "Auto");
+        break;
+    case SET_ANKI_HOST:
+        snprintf(label, lcap, "Anki tablet (A: load decks)");
+        snprintf(value, vcap, "%s", s_anki.host[0] ? s_anki.host : "not set (config.ini)");
+        break;
+    case SET_ANKI_DECK:
+        snprintf(label, lcap, "%s", s_anki_decks_n > 0 ? "Anki deck (\uE07B\uE07C)" : "Anki deck (A: load list)");
+        snprintf(value, vcap, "%s", s_anki_job == ANKI_LISTS ? "loading..." : s_anki.deck);
+        break;
+    case SET_ANKI_MODEL:
+        snprintf(label, lcap, "%s", s_anki_models_n > 0 ? "Note type (\uE07B\uE07C)" : "Note type (A: load list)");
+        if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) snprintf(value, vcap, "loading...");
+        else if (s_anki_is_kiku) snprintf(value, vcap, "%s (Kiku)", s_anki.model);
+        else snprintf(value, vcap, "%s: %s / %s", s_anki.model, s_anki.front, s_anki.back);
         break;
     case SET_TOUCH_SCAN:
         snprintf(label, lcap, "Two-finger touch scans");
@@ -1937,18 +2415,9 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Keep screenshots (bug reports)");
         snprintf(value, vcap, "%s", s_save_scans ? "On" : "Off");
         break;
-    case SET_ANKI:
-        snprintf(label, lcap, "Anki PC (A: find)");
-        snprintf(value, vcap, "%s", s_anki_job == ANKI_SCAN ? "searching..." : s_anki.host[0] ? s_anki.host : "not set");
-        break;
-    case SET_ANKI_DECK:
-        snprintf(label, lcap, "%s", s_anki_decks_n > 0 ? "Anki deck (\uE07B\uE07C)" : "Anki deck (A: load list)");
-        snprintf(value, vcap, "%s", s_anki_job == ANKI_LISTS ? "loading..." : s_anki.deck);
-        break;
-    case SET_ANKI_MODEL:
-        snprintf(label, lcap, "%s", s_anki_models_n > 0 ? "Note type (\uE07B\uE07C)" : "Note type (A: load list)");
-        if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) snprintf(value, vcap, "loading...");
-        else snprintf(value, vcap, "%s: %s / %s", s_anki.model, s_anki.front, s_anki.back);
+    case SET_PITCH:
+        snprintf(label, lcap, "Pitch accent");
+        snprintf(value, vcap, "%s", s_pitch ? "On" : "Off");
         break;
     default:
         label[0] = '\0';
@@ -1973,7 +2442,10 @@ static void setting_change(int row, int dir) {
         if (dir != 0) return;
         if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
         refresh_editor_thumb();
-        open_editor(game_has_region() ? s_scan_rect : safir_default_dialogue_rect());
+        /* No saved box yet: the default dialogue strip, or a tall right-side box in tate mode. */
+        open_editor(game_has_region() ? s_scan_rect
+                                      : s_tategaki ? safir_rect_make(896, 80, 320, 560)
+                                                   : safir_default_dialogue_rect());
         return;
     case SET_GAME_RESET:
         if (dir != 0) return;
@@ -1983,40 +2455,76 @@ static void setting_change(int row, int dir) {
             snprintf(s_set_note, sizeof(s_set_note), "This game scans the full screen again.");
         }
         return;
+    case SET_TEXT_DIR: {
+        s_tategaki = !s_tategaki;
+        safir_ocr_vocr_set_text_direction(s_tategaki ? SAFIR_TEXT_TATE : SAFIR_TEXT_YOKO);
+        s_dir_changed = true;
+        s_prev_ocr_ok = false; /* the cached scan was read the other way */
+        s_pre_ready = false;
+        if (s_pre_state) safir_prescan_reset(&s_pre);
+        if (s_tategaki && !s_tate_model_off) {
+            /* First tate use in this session: load the vertical engine now (its room
+             * was reserved at startup when tate was already on; toggled on from yoko
+             * it loads only if the block has room left). */
+            const bool vok = try_load_vertical_model();
+            snprintf(s_set_note, sizeof(s_set_note), "Tate (vertical columns): %s (rescan on exit or Y).",
+                     vok ? "V-model loaded" : find_vertical_model() ? "V-model needs an overlay restart, splice for now"
+                                                                   : "no V-model file, splice fallback");
+        } else {
+            snprintf(s_set_note, sizeof(s_set_note), "%s: rescan on exit (or Y).",
+                     s_tategaki ? "Tate (vertical columns)" : "Yoko (horizontal)");
+        }
+        break;
+    }
+    case SET_TATE_MODEL: {
+        s_tate_model_off = !s_tate_model_off;
+        if (s_tate_model_off) {
+            if (s_switch_ocr && s_ocr_loaded) safir_ocr_vocr_set_vertical_enabled(s_switch_ocr, false);
+            snprintf(s_set_note, sizeof(s_set_note), "Off: tategaki uses the splice fallback.");
+        } else if (s_tategaki && try_load_vertical_model()) {
+            snprintf(s_set_note, sizeof(s_set_note), "On: vertical model loaded.");
+        } else {
+            snprintf(s_set_note, sizeof(s_set_note), "On: loads when Text direction is Tate.");
+        }
+        break;
+    }
+    case SET_DICT: {
+        s_dict_source = (s_dict_source + DICT_SOURCE_COUNT + step) % DICT_SOURCE_COUNT;
+        safir_dict_close(&s_switch_dict);
+        s_dict_loaded = false;
+        s_scan_words.clear();
+        s_scan_lines.clear();
+        s_line_box_n = 0;
+        s_entries.clear();
+        s_sel = -1;
+        s_popup = false;
+        s_layout.word = -2;
+        s_prev_ocr_ok = false; /* force rescan to re-segment with the new dictionary */
+        s_pre_ready = false;
+        if (s_pre_state) safir_prescan_reset(&s_pre);
+        load_dictionary();
+        snprintf(s_set_note, sizeof(s_set_note), "%s", s_dict_status);
+        break;
+    }
     case SET_OCR_MODEL:
         s_ocr_model_pref = (s_ocr_model_pref + 3 + step) % 3;
         snprintf(s_set_note, sizeof(s_set_note), "Takes effect the next time Safir starts.");
         break;
-    case SET_INSTANT:
-        if (!s_instant) {
-            if (!prescan_enable(s_set_note, sizeof(s_set_note))) return; /* the note says why */
-            s_instant = true;
-            snprintf(s_set_note, sizeof(s_set_note), "On: close Safir, advance the text, open it again.");
-        } else {
-            s_instant = false;
-            s_pre_ready = false;
-        }
-        break;
-    case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
-    case SET_SAVE_SCANS: s_save_scans = !s_save_scans; break;
-    case SET_ANKI:
-        if (dir == 0) {
-            if (anki_start(ANKI_SCAN)) snprintf(s_set_note, sizeof(s_set_note), "Looking for Anki on the network...");
+    case SET_ANKI_HOST:
+        if (dir != 0) {
+            snprintf(s_set_note, sizeof(s_set_note), "Edit anki_host in config.ini.");
             return;
         }
-        if (s_anki_job != ANKI_IDLE || s_anki_found_n < 2) return;
-        {
-            int cur = 0;
-            for (int i = 0; i < s_anki_found_n; ++i)
-                if (strcmp(s_anki_found[i], s_anki.host) == 0) cur = i;
-            cur = (cur + dir + s_anki_found_n) % s_anki_found_n;
-            snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[cur]);
+        if (!s_anki.host[0]) {
+            snprintf(s_set_note, sizeof(s_set_note), "Set anki_host in config.ini first.");
+            return;
         }
-        break;
+        if (anki_start(ANKI_LISTS)) snprintf(s_set_note, sizeof(s_set_note), "Asking Anki for its decks...");
+        return;
     case SET_ANKI_DECK:
     case SET_ANKI_MODEL: {
         if (s_anki_job != ANKI_IDLE) return;
-        if (!s_anki.host[0]) { snprintf(s_set_note, sizeof(s_set_note), "Find the Anki PC first (row above)."); return; }
+        if (!s_anki.host[0]) { snprintf(s_set_note, sizeof(s_set_note), "Set anki_host in config.ini first."); return; }
         const bool deck = row == SET_ANKI_DECK;
         const int n = deck ? s_anki_decks_n : s_anki_models_n;
         if (dir == 0 || n <= 0) { /* load (or reload) the lists */
@@ -2034,9 +2542,29 @@ static void setting_change(int row, int dir) {
             at = at < 0 ? (dir > 0 ? 0 : n - 1) : (at + dir + n) % n;
             if (strlen(list[at]) < cap) break;
         }
-        if (strlen(list[at]) >= cap) return;
+        if (at < 0 || strlen(list[at]) >= cap) return;
         snprintf(cur, cap, "%s", list[at]);
+        if (!deck) s_anki_is_kiku = strstr(cur, "Kiku") != nullptr; /* provisional until the fields arrive */
         if (!deck && anki_start(ANKI_FIELDS)) snprintf(s_set_note, sizeof(s_set_note), "Reading the fields of %s...", cur);
+        break;
+    }
+    case SET_INSTANT:
+        if (!s_instant) {
+            if (!prescan_enable(s_set_note, sizeof(s_set_note))) return; /* the note says why */
+            s_instant = true;
+            snprintf(s_set_note, sizeof(s_set_note), "On: close Safir, advance the text, open it again.");
+        } else {
+            s_instant = false;
+            s_pre_ready = false;
+        }
+        break;
+    case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
+    case SET_SAVE_SCANS: s_save_scans = !s_save_scans; break;
+    case SET_PITCH: {
+        s_pitch = !s_pitch;
+        s_layout.word = -2; /* recompute layout (pitch string) on next draw */
+        snprintf(s_set_note, sizeof(s_set_note), "%s", !s_pitch ? "Pitch hidden."
+                                                                  : "Line above = high, below = low. A final step marks a drop.");
         break;
     }
     default: return;
@@ -2148,7 +2676,16 @@ private:
         r->drawRect(0, 0, W, H, a(kBg));
         r->drawString("Safir settings", false, kPad, y + 26, kBodyFont, a(kAccent));
         y += 38;
-        for (int i = 0; i < SET_ROWS; ++i) {
+        /* A small popup (tight heap) is shorter than the full list: show a window of
+         * rows that follows the selection instead of drawing the rest off-screen. */
+        const int visible = std::max(1, (int)((H - 38 - 32) / row_h));
+        int first = 0;
+        if (SET_ROWS > visible) {
+            first = s_set_row - visible + 1;
+            if (first < 0) first = 0;
+            if (first > SET_ROWS - visible) first = SET_ROWS - visible;
+        }
+        for (int i = first; i < SET_ROWS && i < first + visible; ++i) {
             char label[96], value[200];
             setting_text(i, label, sizeof(label), value, sizeof(value));
             if (i == s_set_row) r->drawRect(0, y, W, row_h, a(kStrip));
@@ -2220,8 +2757,8 @@ private:
             y += shown * 20 + 2 * kPad;
         }
         char hint[160];
-        snprintf(hint, sizeof(hint), " rescan    word    settings    back to game    %s scan    exit",
-                 s_scan_combo_name);
+        snprintf(hint, sizeof(hint), " rescan   %s word    settings    back to game    %s scan    exit",
+                 scan_vertical() ? "" : "", s_scan_combo_name);
         s32 hw = std::min<s32>(W, text_w(r, hint, kSmallFont) + 2 * kPad);
         r->drawRect((W - hw) / 2, y, hw, 24, a(kBg));
         r->drawString(hint, false, (W - hw) / 2 + kPad, y + 17, kSmallFont, a(kDim));
@@ -2275,6 +2812,13 @@ private:
             s_layout.word = s_sel;
             s_layout.entry = s_entry;
             s_layout.width = W;
+            s_layout.pitch[0] = 0;
+            s_layout.accent = s_layout.accents = 0;
+            if (s_pitch && e && e->pitch_mask) { /* mask 0 = no pitch data: draw nothing */
+                if (safir_pitch_mask_to_accent(e->pitch_mask, s_layout.pitch, sizeof(s_layout.pitch)))
+                    s_layout.accents = safir_pitch_filter(e->reading.empty() ? e->headword.c_str() : e->reading.c_str(),
+                                                          s_layout.pitch);
+            }
             s_layout.gloss = e ? wrap_measured(r, senses_on_lines(e->gloss), kGlossFont, W - 2 * kPad - 6)
                                : std::vector<std::string>{ "No dictionary entry." };
             s_layout.has_rule = e && (!e->rule.empty() || e->surface != e->headword);
@@ -2288,36 +2832,72 @@ private:
         /* Outside the word's whole text block, so the rest of the dialogue stays readable:
          * below it when the block is in the top half, above it otherwise, whichever side has
          * room for the header and a few glossary lines. Only when neither side has room does
-         * the popup sit next to the word itself (covering other lines of the block). */
+         * the popup sit next to the word itself (covering other lines of the block).
+         * Tategaki: columns are tall and the free space is beside the block, so the popup
+         * goes left or right of it (vertically centred on the word), falling back to
+         * above/below the word's own segment when neither side fits the popup width. */
         s32 bx0, by0, bx1, by1;
         word_text_block(w, &bx0, &by0, &bx1, &by1);
         const s32 want = fixed + std::min<s32>(total, 3) * kGlossLine;
-        s32 anchor_top = by0, anchor_bottom = by1;
-        /* A tall block (a full-screen scan of a menu or a page of text) would push the popup
-         * far from the word: then only the word's own line is kept clear. */
-        const s32 line_h = std::max<s32>(16, w.y1 - w.y0);
-        if (by1 - by0 > 4 * line_h) {
-            anchor_top = w.y0; anchor_bottom = w.y1;
-            if (w.line < s_line_box_n) {
-                anchor_top = std::min<s32>(anchor_top, s_line_box[w.line][1]);
-                anchor_bottom = std::max<s32>(anchor_bottom, s_line_box[w.line][3]);
+        s32 lines, ph, sx, sy;
+        bool above = false, side = false;
+        if (scan_vertical()) {
+            const s32 room_left = bx0 - 8, room_right = 1280 - (bx1 + 8);
+            const bool prefer_left = (bx0 + bx1) / 2 > 640;
+            bool left = false, use_side = false;
+            if (prefer_left) {
+                if (room_left >= W) { left = true; use_side = true; }
+                else if (room_right >= W) { left = false; use_side = true; }
+            } else {
+                if (room_right >= W) { left = false; use_side = true; }
+                else if (room_left >= W) { left = true; use_side = true; }
             }
+            if (use_side) {
+                side = true;
+                lines = std::min<s32>(total, max_lines);
+                ph = fixed + lines * kGlossLine;
+                sx = left ? bx0 - 8 - W : bx1 + 8;
+                sy = std::clamp<s32>((w.y0 + w.y1) / 2 - ph / 2, 0, 720 - ph);
+            } else {
+                const s32 anchor_top = w.y0, anchor_bottom = w.y1;
+                const s32 room_below = 720 - (anchor_bottom + 8), room_above = anchor_top - 8;
+                const bool prefer_above = (anchor_top + anchor_bottom) / 2 > 360;
+                above = prefer_above ? (room_above >= want || room_above > room_below)
+                                     : !(room_below >= want || room_below >= room_above);
+                const s32 room = std::min<s32>(H, above ? room_above : room_below);
+                lines = std::min<s32>(total, std::min<s32>(max_lines, std::max<s32>(1, (room - fixed) / kGlossLine)));
+                ph = fixed + lines * kGlossLine;
+                sx = std::clamp<s32>(w.x0 - 24, 0, 1280 - W);
+                sy = std::clamp<s32>(above ? anchor_top - 8 - ph : anchor_bottom + 8, 0, 720 - ph);
+            }
+        } else {
+            s32 anchor_top = by0, anchor_bottom = by1;
+            /* A tall block (a full-screen scan of a menu or a page of text) would push the popup
+             * far from the word: then only the word's own line is kept clear. */
+            const s32 line_h = std::max<s32>(16, w.y1 - w.y0);
+            if (by1 - by0 > 4 * line_h) {
+                anchor_top = w.y0; anchor_bottom = w.y1;
+                if (w.line < s_line_box_n) {
+                    anchor_top = std::min<s32>(anchor_top, s_line_box[w.line][1]);
+                    anchor_bottom = std::max<s32>(anchor_bottom, s_line_box[w.line][3]);
+                }
+            }
+            if (std::max(720 - (anchor_bottom + 8), anchor_top - 8) < want) { anchor_top = w.y0; anchor_bottom = w.y1; }
+            s32 room_below = 720 - (anchor_bottom + 8), room_above = anchor_top - 8;
+            bool prefer_above = (anchor_top + anchor_bottom) / 2 > 360;
+            above = prefer_above ? (room_above >= want || room_above > room_below)
+                                 : !(room_below >= want || room_below >= room_above);
+            s32 room = std::min<s32>(H, above ? room_above : room_below);
+            lines = std::min<s32>(total, std::min<s32>(max_lines, std::max<s32>(1, (room - fixed) / kGlossLine)));
+            ph = fixed + lines * kGlossLine;
+            sx = std::clamp<s32>(w.x0 - 24, 0, 1280 - W);
+            sy = above ? anchor_top - 8 - ph : anchor_bottom + 8;
+            sy = std::clamp<s32>(sy, 0, 720 - ph);
         }
-        if (std::max(720 - (anchor_bottom + 8), anchor_top - 8) < want) { anchor_top = w.y0; anchor_bottom = w.y1; }
-        s32 room_below = 720 - (anchor_bottom + 8), room_above = anchor_top - 8;
-        bool prefer_above = (anchor_top + anchor_bottom) / 2 > 360;
-        bool above = prefer_above ? (room_above >= want || room_above > room_below)
-                                  : !(room_below >= want || room_below >= room_above);
-        s32 room = std::min<s32>(H, above ? room_above : room_below);
-        s32 lines = std::min<s32>(total, std::min<s32>(max_lines, std::max<s32>(1, (room - fixed) / kGlossLine)));
         if (s_scroll > total - lines) s_scroll = std::max<s32>(0, total - lines);
-        const s32 ph = fixed + lines * kGlossLine;
-
-        s32 sx = std::clamp<s32>(w.x0 - 24, 0, 1280 - W);
-        s32 sy = above ? anchor_top - 8 - ph : anchor_bottom + 8;
-        sy = std::clamp<s32>(sy, 0, 720 - ph);
-        /* Layer: popup at its top when it hangs below the word, at its bottom when above. */
-        s32 ly = std::clamp<s32>(above ? sy + ph - H : sy, 0, 720 - H);
+        /* Layer: popup at its top when it hangs below the word, at its bottom when above;
+         * beside the block (side) its top is the layer top. */
+        s32 ly = std::clamp<s32>(side ? sy : (above ? sy + ph - H : sy), 0, 720 - H);
         if (!move_layer(r, sx, ly)) return;
         const s32 x = sx - layer_x();
         const s32 y = sy - layer_y();
@@ -2329,9 +2909,66 @@ private:
 
         s32 cy = y + 32 + 8 + 28;
         const char *head = e ? e->headword.c_str() : w.surface.c_str();
-        s32 hx = x + kPad + text_w(r, head, kHeadFont) + 10;
-        r->drawString(head, false, x + kPad, cy, kHeadFont, a(kText));
-        if (e && !e->reading.empty()) r->drawString(e->reading.c_str(), false, hx, cy, kReadFont, a(kReading));
+        /* Pitch contour (upstream v0.4 draw_pitch, adapted): runs of high/low kana get a
+         * blue line above/below with a stroke at each change; never a partial contour. */
+        auto draw_pitch = [&](const char *kana, s32 px, float font, s32 room) -> bool {
+            SafirPitchContour contour{};
+            const char *position = s_layout.pitch;
+            for (int i = 0; i < s_layout.accent; ++i) {
+                const char *nx = strchr(position, ',');
+                if (!nx) return false;
+                position = nx + 1;
+            }
+            if (!safir_pitch_contour(kana, position, &contour)) return false;
+            const s32 width = text_w(r, kana, font) + 4 * (s32)contour.count;
+            if (width > room) return false;
+            const auto ink = a(kAccent);
+            const auto text = a(font == kHeadFont ? kText : kReading);
+            const s32 top = cy - (s32)font - 2, bottom = cy + 4;
+            char run[256];
+            unsigned start = 0;
+            bool high = contour.first_high;
+            for (unsigned i = 0; i < contour.count; ++i) {
+                const unsigned end = contour.end[i];
+                if (end <= start || end - start >= sizeof(run)) return false;
+                memcpy(run, kana + start, end - start);
+                run[end - start] = 0;
+                const s32 advance = (s32)r->drawString(run, false, px + 2, cy, font, text).first + 4;
+                r->drawRect(px, high ? top : bottom, advance, 2, ink);
+                px += advance;
+                if (i + 1 < contour.count || contour.final_drop || contour.final_rise)
+                    r->drawRect(px - 2, top, 2, bottom - top + 2, ink);
+                start = end;
+                high = !high;
+            }
+            return true;
+        };
+        {
+            char idx0[24];
+            snprintf(idx0, sizeof(idx0), "%d/%zu", e ? s_entry + 1 : 0, s_entries.size());
+            const s32 hright = x + W - kPad - text_w(r, idx0, kSmallFont);
+            s32 avail = hright - x - kPad - 12;
+            if (s_layout.accents > 1) {
+                char hint[32];
+                snprintf(hint, sizeof(hint), "R3 pitch %d/%d", s_layout.accent + 1, s_layout.accents);
+                avail -= text_w(r, hint, kSmallFont) + 8;
+                r->drawString(hint, false, x + kPad + avail + 8, cy - 8, kSmallFont, a(kReading));
+            }
+            const bool have_reading = e && !e->reading.empty() && e->reading != head;
+            const std::string title = fit_text(r, head, kHeadFont, have_reading ? avail * 3 / 5 : avail);
+            if (!have_reading && s_layout.accents > 0 && draw_pitch(head, x + kPad, kHeadFont, avail)) {
+                /* contour drawn over the headword itself */
+            } else {
+                r->drawString(title.c_str(), false, x + kPad, cy, kHeadFont, a(kText));
+            }
+            if (have_reading) {
+                const s32 used = text_w(r, title.c_str(), kHeadFont) + 10;
+                if (!(s_layout.accents > 0 && draw_pitch(e->reading.c_str(), x + kPad + used, kReadFont, avail - used))) {
+                    const std::string rd = fit_text(r, e->reading.c_str(), kReadFont, avail - used);
+                    r->drawString(rd.c_str(), false, x + kPad + used, cy, kReadFont, a(kReading));
+                }
+            }
+        }
         char idx[24];
         snprintf(idx, sizeof(idx), "%d/%zu", e ? s_entry + 1 : 0, s_entries.size());
         r->drawString(idx, false, x + W - kPad - text_w(r, idx, kSmallFont), cy - 8, kSmallFont, a(kDim));
@@ -2364,7 +3001,8 @@ private:
         /* Footer: controls, and which word of the scan this is. */
         s32 fy = y + ph - 9;
         char hint[160];
-        snprintf(hint, sizeof(hint), " entry    word    scroll    rescan    close    Anki");
+        snprintf(hint, sizeof(hint), " entry   %s word    scroll    rescan    close    Anki",
+                 scan_vertical() ? "" : "");
         r->drawString(hint, false, x + kPad, fy, kSmallFont, a(kDim));
         char pos[24];
         snprintf(pos, sizeof(pos), "word %d/%zu", s_sel + 1, s_scan_words.size());
@@ -2459,6 +3097,7 @@ public:
                 set_pill("%s", m);
             }
         }
+
         /* Reopen detection that does not depend on how the overlay was closed. While it is
          * hidden, libtesla's main thread sleeps in eventWait, so update() stops running; a
          * gap of more than 0.5 s between two updates means it was closed and opened again.
@@ -2647,7 +3286,15 @@ public:
             return true;
         }
         if (s_settings) {
-            if (keysDown & (HidNpadButton_B | HidNpadButton_X)) { s_settings = false; return true; }
+            if (keysDown & (HidNpadButton_B | HidNpadButton_X)) {
+                s_settings = false;
+                if (s_dir_changed) { /* the screen was read the other way: read it again now */
+                    s_dir_changed = false;
+                    s_capture_failures = 0;
+                    start_scan();
+                }
+                return true;
+            }
             if (keysDown & HidNpadButton_AnyDown) s_set_row = (s_set_row + 1) % SET_ROWS;
             if (keysDown & HidNpadButton_AnyUp) s_set_row = (s_set_row + SET_ROWS - 1) % SET_ROWS;
             if (keysDown & HidNpadButton_A) setting_change(s_set_row, 0);
@@ -2671,6 +3318,7 @@ public:
         if (keysDown & HidNpadButton_Y) { s_capture_failures = 0; start_scan(); return true; }
         if ((keysDown & HidNpadButton_Minus) && s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size() &&
             s_entry >= 0 && s_entry < (int)s_entries.size()) {
+            if (s_entries_for != s_sel) load_entries(s_sel);
             add_to_anki();
             return true;
         }
@@ -2684,12 +3332,35 @@ public:
             else s_popup = !s_popup;
             return true;
         }
+        if ((keysDown & HidNpadButton_StickR) && s_popup && s_layout.accents > 1) {
+            s_layout.accent = (s_layout.accent + 1) % s_layout.accents;
+            return true;
+        }
         if (keysDown & HidNpadButton_R) { if (s_popup) step_entry(+1); return true; }
         if (keysDown & HidNpadButton_L) { if (s_popup) step_entry(-1); return true; }
-        if (keysDown & HidNpadButton_AnyRight && !(keysDown & HidNpadButton_StickRRight)) { select_word(s_sel < 0 ? 0 : s_sel + 1); return true; }
-        if (keysDown & HidNpadButton_AnyLeft && !(keysDown & HidNpadButton_StickRLeft))   { select_word(s_sel < 0 ? 0 : s_sel - 1); return true; }
-        if (keysDown & HidNpadButton_AnyDown && !(keysDown & HidNpadButton_StickRDown)) { select_line(+1); return true; }
-        if (keysDown & HidNpadButton_AnyUp && !(keysDown & HidNpadButton_StickRUp))     { select_line(-1); return true; }
+        /* Word/line navigation follows the reading direction: in tate mode words
+         * advance downward and columns leftward (lines are ordered right-to-left).
+         * Holding a D-pad direction or the left stick repeats: the press fires at once,
+         * again after a short delay (~0.3 s), then every 6th frame while held. */
+        static u32 nav_rep = 0;
+        static u64 nav_prev = 0;
+        const u64 nav_held = keysHeld & (HidNpadButton_AnyLeft | HidNpadButton_AnyRight |
+                                         HidNpadButton_AnyUp | HidNpadButton_AnyDown);
+        if (nav_held != nav_prev) nav_rep = 0;
+        nav_prev = nav_held;
+        if (nav_held) nav_rep++;
+        const u64 nav = keysDown | ((nav_held && nav_rep > 18 && (nav_rep % 6) == 0) ? nav_held : 0);
+        if (scan_vertical()) {
+            if (nav & HidNpadButton_AnyDown && !(nav & HidNpadButton_StickRDown)) { select_word(s_sel < 0 ? 0 : s_sel + 1); return true; }
+            if (nav & HidNpadButton_AnyUp && !(nav & HidNpadButton_StickRUp))     { select_word(s_sel < 0 ? 0 : s_sel - 1); return true; }
+            if (nav & HidNpadButton_AnyLeft && !(nav & HidNpadButton_StickRLeft))   { select_line(+1); return true; }
+            if (nav & HidNpadButton_AnyRight && !(nav & HidNpadButton_StickRRight)) { select_line(-1); return true; }
+        } else {
+            if (nav & HidNpadButton_AnyRight && !(nav & HidNpadButton_StickRRight)) { select_word(s_sel < 0 ? 0 : s_sel + 1); return true; }
+            if (nav & HidNpadButton_AnyLeft && !(nav & HidNpadButton_StickRLeft))   { select_word(s_sel < 0 ? 0 : s_sel - 1); return true; }
+            if (nav & HidNpadButton_AnyDown && !(nav & HidNpadButton_StickRDown)) { select_line(+1); return true; }
+            if (nav & HidNpadButton_AnyUp && !(nav & HidNpadButton_StickRUp))     { select_line(-1); return true; }
+        }
 
         /* Scroll the glossary: ZL/ZR, or the right stick (repeats while held). */
         static u32 repeat = 0;
@@ -2710,20 +3381,51 @@ public:
         }
         repeat = 0;
         repeat_x = 0;
-        (void)keysHeld;
         return true;
     }
 };
+
+/* Glyph cache storage (see safir_glyph_cache.h): the overlay's own big buffers, with a
+ * retry ladder -- a cold-boot heap can fail the 160 KB arena malloc and silently leave
+ * libtesla's tiny built-in fallback in place (constant cache resets, dropped glyphs on
+ * long strings). Retried on first show too, when the heap has settled after boot. */
+static SafirGlyph *s_glyph_slots = nullptr;
+static uint8_t *s_glyph_arena = nullptr;
+static bool s_glyph_big = false;
+static void glyph_storage_try(u32 slot_count, size_t arena_bytes) {
+    if (s_glyph_big) return;
+    SafirGlyph *slots = (SafirGlyph *)malloc((size_t)slot_count * sizeof(SafirGlyph));
+    uint8_t *arena = (uint8_t *)malloc(arena_bytes);
+    if (!slots || !arena) {
+        free(slots);
+        free(arena);
+        return;
+    }
+    free(s_glyph_slots); /* a previous smaller success; safe: no draw runs here */
+    free(s_glyph_arena);
+    s_glyph_slots = slots;
+    s_glyph_arena = arena;
+    tsl::gfx::Renderer::setGlyphCacheStorage(slots, slot_count, arena, arena_bytes);
+    s_glyph_big = true;
+    evlog("glyph cache: %u slots, %zu KB arena", slot_count, arena_bytes / 1024);
+}
+static void glyph_storage_setup(void) {
+    glyph_storage_try(1024, 160 * 1024);
+    if (!s_glyph_big) glyph_storage_try(512, 96 * 1024);
+    if (!s_glyph_big) glyph_storage_try(256, 48 * 1024);
+    if (!s_glyph_big) evlog("glyph cache: tiny built-in fallback (retries on show)");
+}
 
 class SafirOverlay : public tsl::Overlay {
 public:
     virtual void initServices() override {
         /* tsl::loop() already wraps initServices() in an sm session. */
         tsl::cfg::FullScreen = true; /* popup over the game: initScreen() runs after this */
-        s_rc_capssc = capsscInitialize();
+        s_rc_capssc = safir_caps_hold(); /* one caps:sc session for the overlay's life; captures retry the open if this failed */
         s_rc_pminfo = pminfoInitialize();
 
         fsdevMountSdmc();
+        safir_anki_settings_default(&s_anki);
         load_scan_combo();
         load_tutorial_state();
         /* Long-lived buffers before the framebuffers, so they never split the heap later.
@@ -2733,12 +3435,7 @@ public:
         static const size_t kGlyphArena = 160 * 1024;
         choose_ocr_model(kPageCacheBytes + kGlyphSlots * sizeof(SafirGlyph) + kGlyphArena); /* the biggest one first */
         s_page_cache = malloc(kPageCacheBytes);
-        {
-            SafirGlyph *slots = (SafirGlyph *)malloc(kGlyphSlots * sizeof(SafirGlyph));
-            u8 *arena = (u8 *)malloc(kGlyphArena);
-            if (slots && arena) tsl::gfx::Renderer::setGlyphCacheStorage(slots, kGlyphSlots, arena, kGlyphArena);
-            else { free(slots); free(arena); } /* the small built-in storage stays */
-        }
+        glyph_storage_setup(); /* the small built-in storage stays only if every try fails */
         mutexInit(&s_engine_mx);
         if (s_instant) { /* the instant-scan buffer before the popup takes the rest */
             char note[96];
@@ -2752,6 +3449,10 @@ public:
 
         safir_ledger_init();
 
+        if (s_anki.host[0] && !s_anki_fields_asked) {
+            s_anki_fields_asked = true;
+            anki_start(ANKI_FIELDS); /* learn the note type's fields (and Kiku-ness) before the first send */
+        }
         refresh_game_region();
         evlog("overlay loaded; scan combo %s", s_scan_combo_name);
         evlog("%s", s_ocr_model_note);
@@ -2763,9 +3464,9 @@ public:
          * dictionary's FILE* was still open: libc's exit() then flushed that stream
          * through a NULL devoptab entry. Stop the worker, close every file, THEN unmount. */
         evlog_hold(false);
-        prescan_stop_thread();        /* joined before anything it uses is closed */
-        safir_net_cancel();
+        safir_net_cancel();           /* an Anki job must not outlive the unload */
         anki_join();
+        prescan_stop_thread();        /* joined before anything it uses is closed */
         free(s_pre_state);
         s_pre_state = nullptr;
 
@@ -2779,15 +3480,17 @@ public:
         release_capture_buffers();
 
         fsdevUnmountDevice("sdmc");
-        if (R_SUCCEEDED(s_rc_capssc)) capsscExit();
+        safir_caps_release();
         if (R_SUCCEEDED(s_rc_pminfo)) pminfoExit();
     }
 
     virtual void onShow() override {
         ::requestForeground(true);
+        if (!s_glyph_big) glyph_storage_setup(); /* boot-time heap settled: retry the real storage */
         s_pre_fg = true;            /* the instant-scan thread stands down */
         s_scan_on_show = true;      /* every time the overlay opens: scan what is on screen */
         s_settings = false;
+        s_dir_changed = false;      /* the on-open scan reads the current direction anyway */
         if (s_suggest_after_scan) { /* "Find the textbox" did not finish: back to the saved box */
             s_suggest_after_scan = false;
             s_region_known = false;

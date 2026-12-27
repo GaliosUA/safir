@@ -57,7 +57,11 @@ static const SocketInitConfig kSockCfgs[] = {
     },
 };
 
-static bool s_open = false;
+/* Opens are counted (upstream v0.4): overlapping users must not tear the BSD session
+ * down under each other. Our Anki jobs are serial today, but this keeps the port safe
+ * if a second network user appears. */
+static Mutex s_mx;
+static int s_refs = 0;
 static volatile bool s_cancel = false;
 
 /* libtesla closes its sm session after initServices() (tesla.hpp doWithSmSession), so getting
@@ -67,18 +71,24 @@ static void sm_close(void) { smExit(); }
 
 void safir_net_cancel(void) { s_cancel = true; }
 
-uint32_t safir_net_open(char *diag, size_t cap) {
+static uint32_t net_open_from(size_t start, char *diag, size_t cap) {
     if (cap) diag[0] = '\0';
-    if (s_open) return 0;
+    mutexLock(&s_mx);
+    if (s_refs > 0) {
+        s_refs++;
+        mutexUnlock(&s_mx);
+        return 0;
+    }
     s_cancel = false;
     Result rc = 0, first = 0;
     size_t used = 0;
     const Result smrc = sm_open();
     if (R_FAILED(smrc)) {
         snprintf(diag, cap, "sm: %04u-%04u", 2000u + R_MODULE(smrc), R_DESCRIPTION(smrc));
+        mutexUnlock(&s_mx);
         return smrc;
     }
-    for (size_t i = 0; i < sizeof(kSockCfgs) / sizeof(kSockCfgs[0]); ++i) {
+    for (size_t i = start; i < sizeof(kSockCfgs) / sizeof(kSockCfgs[0]); ++i) {
         rc = socketInitialize(&kSockCfgs[i]);
         if (used < cap) {
             const int w = snprintf(diag + used, cap - used, "%sconfig %u: %04u-%04u", used ? ", " : "",
@@ -86,15 +96,21 @@ uint32_t safir_net_open(char *diag, size_t cap) {
             if (w > 0) used += (size_t)w;
         }
         if (R_SUCCEEDED(rc)) {
-            s_open = true;
+            s_refs = 1;
             sm_close();
+            mutexUnlock(&s_mx);
             return 0;
         }
         if (first == 0) first = rc;
     }
     sm_close();
+    mutexUnlock(&s_mx);
     return first; /* the later tries can fail only because the first left a bad state */
 }
+
+uint32_t safir_net_open(char *diag, size_t cap) { return net_open_from(0, diag, cap); }
+/* The small configs only (about 40 KB); kept for parity with upstream's debug-server user. */
+uint32_t safir_net_open_small(char *diag, size_t cap) { return net_open_from(1, diag, cap); }
 
 int safir_net_wifi(void) {
     if (R_FAILED(sm_open())) return -1;
@@ -111,8 +127,9 @@ int safir_net_wifi(void) {
 }
 
 void safir_net_close(void) {
-    if (s_open) socketExit();
-    s_open = false;
+    mutexLock(&s_mx);
+    if (s_refs > 0 && --s_refs == 0) socketExit();
+    mutexUnlock(&s_mx);
 }
 
 void safir_ip_text(uint32_t h, char *out, size_t cap) {

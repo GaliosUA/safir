@@ -46,6 +46,13 @@ static inline SafirRect safir_default_dialogue_rect(void) {
     );
 }
 
+/* Text direction of a scan: yokogaki (left-to-right lines) or tategaki
+ * (top-to-bottom columns, columns ordered right to left). */
+typedef enum SafirTextDirection {
+    SAFIR_TEXT_YOKO = 0,
+    SAFIR_TEXT_TATE = 1
+} SafirTextDirection;
+
 typedef struct SafirCharBox {
     uint32_t codepoint;   /* UTF-32 / Unicode codepoint */
     SafirRect screen_box; /* Screen coordinates (0..1280, 0..720) */
@@ -63,6 +70,7 @@ typedef struct SafirOcrResult {
     uint16_t line_count;
     uint64_t dhash;
     bool cached;          /* True if reused from 0ms perceptual hash cache */
+    uint8_t text_direction; /* SafirTextDirection the lines were read in (reading order) */
 } SafirOcrResult;
 
 #ifdef __cplusplus

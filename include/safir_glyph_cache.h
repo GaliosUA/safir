@@ -28,6 +28,7 @@ typedef struct SafirGlyph {
     int32_t advance;     /* unscaled advance width */
     uint8_t *bitmap;     /* 8-bit coverage, w*h bytes, in the arena; NULL until rendered */
     uint8_t rendered;    /* bitmap made (or the glyph has no pixels) */
+    uint8_t tries;       /* zero-ink renders so far (mid-scan heap squeeze: retry next frame) */
 } SafirGlyph;
 
 typedef struct SafirGlyphCache {
@@ -53,8 +54,9 @@ void safir_glyph_cache_begin(SafirGlyphCache *c);
  * If the table is too full, the cache resets first (pointers from before are invalid). */
 SafirGlyph *safir_glyph_cache_get(SafirGlyphCache *c, uint64_t key, bool *is_new);
 
-/* Bitmap memory for a slot; NULL when the arena is full (a reset is then scheduled for
- * the next safir_glyph_cache_begin, and the glyph is drawn next frame). */
+/* Bitmap memory for a slot. When the arena is full mid-string the cache resets and
+ * retries (preserving this slot's metrics) rather than dropping the glyph; NULL only
+ * when a single glyph is bigger than the whole arena. */
 uint8_t *safir_glyph_cache_bitmap(SafirGlyphCache *c, SafirGlyph *g, uint16_t w, uint16_t h);
 
 #ifdef __cplusplus

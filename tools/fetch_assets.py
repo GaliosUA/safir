@@ -7,6 +7,7 @@ pinned SHA-256.
 
   .cache/models/VOCR6.2_S_w8.vocr     Small OCR model  (bee-san/vita-vn-ocr v0.5.0)
   .cache/models/VOCR6.2_N_w8g2.vocr   Normal OCR model (bee-san/vita-vn-ocr v0.5.0)
+  .cache/models/VOCR6_V_w8.vocr       Vertical (tategaki) model (bee-san/vita-vn-ocr v0.4.2-vertical6.1)
   .cache/models/textspot8_t64n8c16_w8.vtsp  Text line spotter (bee-san/vita-vn-ocr v0.3.10-textspot8.1)
   .cache/JMdict_english.zip           JMdict in Yomitan format (yomidevs/jmdict-yomitan)
   .cache/jiten_freq_global.zip        Jiten frequency list (jiten.moe): ranks the JMdict entries
@@ -34,6 +35,9 @@ ASSETS = [
      "864bbd196d5bc5d3a7bd7918cf7274b3503dfe65d440017ef0781ea7e7ba37d2"),
     (".cache/models/VOCR6.2_N_w8g2.vocr", VOCR + "VOCR6.2_N_w8g2.vocr",
      "107cf084cc0c1a3a61ce4c3f9b9cf6b31d6dff80f0a1bdb94afd3f7ee9ae3bc9"),
+    (".cache/models/VOCR6_V_w8.vocr",
+     "https://github.com/bee-san/vita-vn-ocr/releases/download/v0.4.2-vertical6.1/VOCR6_V_w8.vocr",
+     "40485fceaef46a666bcec7781eca88bc005e9211786638ae0dddfac2eb4eea81"),
     (".cache/models/textspot8_t64n8c16_w8.vtsp",
      "https://github.com/bee-san/vita-vn-ocr/releases/download/v0.3.10-textspot8.1/textspot8_t64n8c16_w8.vtsp",
      "e129d41adfa02c658a7d13d6f98064e6ab6ce9a2bc8c7a56da700a21357b5e1c"),

@@ -13,6 +13,7 @@ extern "C" {
 
 #define SAFIR_DEFAULT_TOUCH_PADDING 12
 #define SAFIR_POPUP_GAP_Y           8
+#define SAFIR_POPUP_GAP_X           8
 
 /* Screen boundaries for popup clamping */
 #define SAFIR_CLAMP_MIN_X 16
@@ -88,6 +89,10 @@ bool safir_hit_test_touch_pos(const SafirTextLine *lines, int line_count, uint16
  * Clamps strictly within [16, 1264] x [16, 704].
  */
 SafirRect safir_compute_popup_rect(SafirRect active_word_box, uint16_t popup_w, uint16_t popup_h);
+
+/* Same, with the scan's text direction: tate places the popup beside the word
+ * (left when the word is in the right half) and falls back above/below. */
+SafirRect safir_compute_popup_rect_dir(SafirRect active_word_box, uint16_t popup_w, uint16_t popup_h, int vertical);
 
 
 /* --- Cursor Navigation --- */

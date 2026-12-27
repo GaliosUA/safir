@@ -4,7 +4,9 @@
  * Guesses a game's textbox from one full-screen scan (the idea of Rubi for Vita's
  * vjo_region_suggest): lines of plausible text height are grouped when they sit under each
  * other, have similar heights and line up; the group with the most kana/kanji is the
- * dialogue, padded by half a line and grown to hold three lines. Pure C, host-tested.
+ * dialogue, padded by half a line and grown to hold three lines. In tate mode the
+ * transpose applies: columns side by side right to left, right edge kept, box opened
+ * leftward. Pure C, host-tested.
  */
 #ifndef SAFIR_REGION_SUGGEST_H
 #define SAFIR_REGION_SUGGEST_H

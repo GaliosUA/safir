@@ -30,6 +30,8 @@ Sync-File dist\dict.bin "$pkg\switch\safir\dict.bin"
 Sync-File dist\VOCR6.2_S_w8.vocr "$pkg\switch\safir\VOCR6.2_S_w8.vocr"
 Sync-File dist\VOCR6.2_N_w8g2.vocr "$pkg\switch\safir\VOCR6.2_N_w8g2.vocr"
 Sync-File dist\textspot8_t64n8c16_w8.vtsp "$pkg\switch\safir\textspot8_t64n8c16_w8.vtsp"
+# Optional vertical (tategaki) model: only packaged when build_switch.ps1 fetched it into dist.
+if (Test-Path "dist\VOCR6_V_w8.vocr") { Sync-File dist\VOCR6_V_w8.vocr "$pkg\switch\safir\VOCR6_V_w8.vocr" }
 
 $config = @"
 [safir]
@@ -51,6 +53,12 @@ touch_scan=1
 share_popup_memory=0
 ; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).
 save_scans=0
+; Text direction: yoko (horizontal lines) or tate (vertical columns, top-to-bottom,
+; columns right-to-left). Tate works best with the textspot8 line finder.
+text_direction=yoko
+; Vertical model for tate: auto (VOCR6_V_w8.vocr next to the other models, loaded
+; in tate mode) or off (columns are spliced together for the horizontal model).
+tate_model=auto
 
 "@
 $cfgPath = Join-Path (Get-Location) "$pkg\config\safir\config.ini"
