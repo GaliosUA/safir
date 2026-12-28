@@ -89,6 +89,8 @@ typedef struct {
     const char *misc_info;      /* game/title tag (MiscInfo) */
     const char *audio_filename; /* stored media name for [sound:...] in ExpressionAudio, or NULL */
     uint16_t pos_mask;          /* SAFIR_POS_* bits, for the <i>(pos, JMdict)</i> in definitions */
+    const char *dict_name;      /* dictionary shown in the definition header (NULL/empty: "JMdict") */
+    const char *dict_lang;      /* gloss language for the header's lang attribute (NULL/empty: "en") */
 } SafirAnkiKikuFields;
 
 /* createDeck + addNote (Kiku fields) in one multi request. ExpressionFurigana is computed

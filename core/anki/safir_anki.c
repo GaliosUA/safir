@@ -763,7 +763,7 @@ static void put_json_html_text(Buf *b, const char *s, size_t n) {
 /* The pack's plain gloss ("1) a; b 2) c") as Yomitan/Jitendex-style HTML: one entry per
  * sense, POS abbreviation from the entry's pos_mask in the <i> header. Kiku's CSS classes
  * (yomitan-glossary) come from the desktop dictionary format. */
-static void put_gloss_html(Buf *b, const char *gloss, uint16_t pos_mask) {
+static void put_gloss_html(Buf *b, const char *gloss, uint16_t pos_mask, const char *dict_name, const char *dict_lang) {
     static const struct { uint16_t bit; const char *abbr; } kPos[] = {
         { SAFIR_POS_NOUN, "n" },       { SAFIR_POS_VERB_ICHIDAN, "v1" }, { SAFIR_POS_VERB_GODAN, "v5" },
         { SAFIR_POS_VERB_SURU, "vs" }, { SAFIR_POS_VERB_KURU, "vk" },    { SAFIR_POS_ADJ_I, "adj-i" },
@@ -786,7 +786,9 @@ static void put_gloss_html(Buf *b, const char *gloss, uint16_t pos_mask) {
         const size_t end = k + 1 < nc ? cuts[k + 1] - 1 : gn;
         const size_t skip = number_prefix(g + begin, end - begin);
         const char *t = g + begin + skip, *te = g + end;
-        put_json_lit(b, "<li data-dictionary=\"JMdict\"><i>(");
+        put_json_lit(b, "<li data-dictionary=\"");
+        put_json_lit(b, (dict_name && dict_name[0]) ? dict_name : "JMdict");
+        put_json_lit(b, "\"><i>(");
         bool firstpos = true;
         for (size_t pi = 0; pi < sizeof(kPos) / sizeof(kPos[0]); ++pi) {
             if (!(pos_mask & kPos[pi].bit)) continue;
@@ -795,7 +797,10 @@ static void put_gloss_html(Buf *b, const char *gloss, uint16_t pos_mask) {
             firstpos = false;
         }
         if (!firstpos) put_json_lit(b, ", ");
-        put_json_lit(b, "JMdict)</i> <span><ul data-sc-content=\"glossary\" lang=\"en\" style=\"list-style-type: circle;\">");
+        put_json_lit(b, (dict_name && dict_name[0]) ? dict_name : "JMdict");
+        put_json_lit(b, ")</i> <span><ul data-sc-content=\"glossary\" lang=\"");
+        put_json_lit(b, (dict_lang && dict_lang[0]) ? dict_lang : "en");
+        put_json_lit(b, "\" style=\"list-style-type: circle;\">");
         while (t < te) {
             const char *semi = t;
             while (semi + 1 < te && !(semi[0] == ';' && semi[1] == ' ')) ++semi;
@@ -810,11 +815,12 @@ static void put_gloss_html(Buf *b, const char *gloss, uint16_t pos_mask) {
     put_json_lit(b, "</ol></div>");
 }
 
-static void field_gloss_html(Buf *b, const char *name, const char *gloss, uint16_t pos_mask, bool first) {
+static void field_gloss_html(Buf *b, const char *name, const char *gloss, uint16_t pos_mask, bool first,
+                             const char *dict_name, const char *dict_lang) {
     if (!first) put(b, ",");
     put_json(b, name);
     put(b, ":\"");
-    put_gloss_html(b, gloss, pos_mask);
+    put_gloss_html(b, gloss, pos_mask, dict_name, dict_lang);
     put(b, "\"");
 }
 
@@ -858,7 +864,7 @@ size_t safir_anki_add_note_kiku_request2(const SafirAnkiSettings *s, const Safir
         first = false;
     }
     /* SelectionText stays empty by design (the user's Kiku profile does not use it). */
-    if (f->definition && f->definition[0]) { field_gloss_html(&r, "MainDefinition", f->definition, f->pos_mask, first); first = false; }
+    if (f->definition && f->definition[0]) { field_gloss_html(&r, "MainDefinition", f->definition, f->pos_mask, first, f->dict_name, f->dict_lang); first = false; }
     if (f->sentence_html && f->sentence_html[0]) {
         if (!first) put(&r, ",");
         field(&r, "Sentence", f->sentence_html);
