@@ -1,6 +1,7 @@
 # make_sd_package.ps1 - lays out everything safir needs on the SD card, ready to copy in one go:
 #   sd_package\switch\.overlays\safir.ovl
-#   sd_package\switch\safir\dict.bin, VOCR6.2_S_w8.vocr, VOCR6.2_N_w8g2.vocr, textspot8_t64n8c16_w8.vtsp
+#   sd_package\switch\safir\dict.bin, kotonohate_en.bin, kotonohate_jp.bin,
+#     VOCR6.2_S_w8.vocr, VOCR6.2_N_w8g2.vocr, textspot8_t64n8c16_w8.vtsp
 #   sd_package\config\safir\config.ini   (every option)
 # Copy the config and switch folders in sd_package onto the SD card root, replacing existing
 # files. Only files whose contents changed are rewritten, so timestamps show what is new.
@@ -10,7 +11,7 @@ param([switch]$Quiet) # -Quiet: no file list (build_switch.ps1 prints its own su
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
-foreach ($f in "dist\safir.ovl", "dist\dict.bin", "dist\VOCR6.2_S_w8.vocr", "dist\VOCR6.2_N_w8g2.vocr", "dist\textspot8_t64n8c16_w8.vtsp") {
+foreach ($f in "dist\safir.ovl", "dist\dict.bin", "dist\kotonohate_en.bin", "dist\kotonohate_jp.bin", "dist\VOCR6.2_S_w8.vocr", "dist\VOCR6.2_N_w8g2.vocr", "dist\textspot8_t64n8c16_w8.vtsp") {
     if (-not (Test-Path $f)) { Write-Host "MISSING: $f (run build_switch.ps1 first)" -ForegroundColor Red; exit 1 }
 }
 
@@ -27,6 +28,8 @@ function Sync-File($src, $dst) {
 }
 Sync-File dist\safir.ovl "$pkg\switch\.overlays\safir.ovl"
 Sync-File dist\dict.bin "$pkg\switch\safir\dict.bin"
+Sync-File dist\kotonohate_en.bin "$pkg\switch\safir\kotonohate_en.bin"
+Sync-File dist\kotonohate_jp.bin "$pkg\switch\safir\kotonohate_jp.bin"
 Sync-File dist\VOCR6.2_S_w8.vocr "$pkg\switch\safir\VOCR6.2_S_w8.vocr"
 Sync-File dist\VOCR6.2_N_w8g2.vocr "$pkg\switch\safir\VOCR6.2_N_w8g2.vocr"
 Sync-File dist\textspot8_t64n8c16_w8.vtsp "$pkg\switch\safir\textspot8_t64n8c16_w8.vtsp"

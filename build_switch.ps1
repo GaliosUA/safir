@@ -12,7 +12,7 @@ function Show-Errors {
         Where-Object { $_.Line.Length -lt 400 } | Select-Object -First 25 | ForEach-Object { "  " + $_.Line.Trim() }
 }
 
-# Models and JMdict are not in git: fetch them (pinned SHA-256) into .cache\ when missing.
+# Models and dictionaries are not in git: fetch them (pinned SHA-256) into .cache\ when missing.
 python tools/fetch_assets.py
 if ($LASTEXITCODE -ne 0) { Write-Host "== BUILD: FAIL (fetching assets)" -ForegroundColor Red; exit 1 }
 
@@ -27,7 +27,7 @@ if ($LASTEXITCODE -ne 0) {
 $updated = @(docker run --rm -v "${PWD}/dist:/dist" safir 2>$null | Where-Object { $_ -like "updated: *" } |
     ForEach-Object { $_.Substring(9) })
 if ($LASTEXITCODE -ne 0) { Write-Host "== BUILD: FAIL (docker run export)" -ForegroundColor Red; exit 1 }
-$missing = @("safir.ovl", "safir.elf", "dict.bin", "VOCR6.2_S_w8.vocr", "VOCR6.2_N_w8g2.vocr", "textspot8_t64n8c16_w8.vtsp") |
+$missing = @("safir.ovl", "safir.elf", "dict.bin", "kotonohate_en.bin", "kotonohate_jp.bin", "VOCR6.2_S_w8.vocr", "VOCR6.2_N_w8g2.vocr", "textspot8_t64n8c16_w8.vtsp") |
     Where-Object { -not (Test-Path (Join-Path "dist" $_)) }
 if ($missing) { Write-Host "== BUILD: FAIL, missing in dist: $($missing -join ', ')" -ForegroundColor Red; exit 1 }
 

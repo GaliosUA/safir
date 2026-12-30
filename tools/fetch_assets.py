@@ -11,10 +11,13 @@ pinned SHA-256.
   .cache/models/textspot8_t64n8c16_w8.vtsp  Text line spotter (bee-san/vita-vn-ocr v0.3.10-textspot8.1)
   .cache/JMdict_english.zip           JMdict in Yomitan format (yomidevs/jmdict-yomitan)
   .cache/jiten_freq_global.zip        Jiten frequency list (jiten.moe): ranks the JMdict entries
+  .cache/terms-en.zip                 Kotonohate English (friedrich-de/kotonohate 2026.12.30)
+  .cache/terms-ja.zip                 Kotonohate Japanese (friedrich-de/kotonohate 2026.12.30)
 
 The OCR models are for NON-COMMERCIAL use only (see their attribution in the
 vita-vn-ocr release). JMdict is (c) the Electronic Dictionary Research and Development
 Group, CC BY-SA 4.0. The Jiten frequency list is by Jiten (https://jiten.moe), CC BY-SA 4.0.
+Kotonohate is by Friedrich, CC BY-NC-SA 4.0.
 Jiten's download URL always serves the newest list, so it cannot be pinned: it is
 downloaded once and kept (delete it to fetch a newer one).
 
@@ -29,6 +32,7 @@ import zipfile
 
 VOCR = "https://github.com/bee-san/vita-vn-ocr/releases/download/v0.5.0/"
 JMDICT = "https://github.com/yomidevs/jmdict-yomitan/releases/download/2026-11-05/"
+KOTONOHATE = "https://github.com/friedrich-de/kotonohate/releases/download/2026.12.30/"
 
 ASSETS = [
     (".cache/models/VOCR6.2_S_w8.vocr", VOCR + "VOCR6.2_S_w8.vocr",
@@ -43,6 +47,10 @@ ASSETS = [
      "e129d41adfa02c658a7d13d6f98064e6ab6ce9a2bc8c7a56da700a21357b5e1c"),
     (".cache/JMdict_english.zip", JMDICT + "JMdict_english.zip",
      "bb27b6b1e86ad86abf658dee09aeabe169674feb94213cbf112db23f6baa2ea7"),
+    (".cache/terms-en.zip", KOTONOHATE + "terms-en.zip",
+     "191a6e722c7a6495eb6afec71982b6a3116be654f494ad070b86e9f8e5106a0d"),
+    (".cache/terms-ja.zip", KOTONOHATE + "terms-ja.zip",
+     "9750fcbba8d4f108dd7e1079adad6bfdbea7c09f807d1f6290a32b605e804813"),
     # Newest list, no pin (Jiten 26-10-02 was 85aab4fb7641a908c2560f30286c22e39448623dbcde8a592fbb86bcd8a272a8).
     (".cache/jiten_freq_global.zip", "https://api.jiten.moe/api/frequency-list/download", None),
 ]

@@ -36,14 +36,18 @@ ENV PATH="${DEVKITPRO}/devkitA64/bin:${DEVKITPRO}/tools/bin:${PATH}"
 
 WORKDIR /workspace
 
-# The dictionary first, in its own layers: Docker reuses them until JMdict_english.zip, the
-# Jiten frequency list or the packer changes, so a code change no longer repacks the 25 MB
-# dictionary (~12 s). Jiten ranks the entries the way Hoshi Reader does (行った: 行く before 行う).
+# The dictionaries first, in their own layers: Docker reuses them until a dictionary zip,
+# the Jiten frequency list or the packer changes, so a code change no longer repacks them.
+# Jiten ranks the JMdict entries the way Hoshi Reader does (行った: 行く before 行う).
 # (A missing .cache/*.zip fails this COPY loudly: run tools/fetch_assets.py.)
-COPY .cache/JMdict_english.zip .cache/jiten_freq_global.zip tools/dict_packer.py /dict_src/
+COPY .cache/JMdict_english.zip .cache/jiten_freq_global.zip .cache/terms-en.zip .cache/terms-ja.zip tools/dict_packer.py /dict_src/
 RUN mkdir -p /workspace/release && \
     python3 /dict_src/dict_packer.py /dict_src/JMdict_english.zip /dict_src/jiten_freq_global.zip \
-        -o /workspace/release/dict.bin
+        -o /workspace/release/dict.bin && \
+    python3 /dict_src/dict_packer.py /dict_src/terms-en.zip \
+        -o /workspace/release/kotonohate_en.bin && \
+    python3 /dict_src/dict_packer.py /dict_src/terms-ja.zip \
+        -o /workspace/release/kotonohate_jp.bin
 
 # Copy repository source code
 COPY . /workspace
@@ -79,6 +83,7 @@ RUN cmake -B build_switch \
 #  `docker run` overwrote the real dist/dict.bin. It also silently synthesized a fake
 #  model when the real one was missing. Both now fail loudly instead.)
 RUN set -e; test -f /workspace/release/dict.bin && \
+    test -f /workspace/release/kotonohate_en.bin && test -f /workspace/release/kotonohate_jp.bin && \
     cp -f build_switch/safir.ovl /workspace/release/ && \
     (cp -f build_switch/safir.elf /workspace/release/ 2>/dev/null || cp -f build_switch/safir.elf.elf /workspace/release/safir.elf) && \
     if [ -f .cache/models/VOCR6.2_S_w8.vocr ]; then cp -f .cache/models/VOCR6.2_S_w8.vocr /workspace/release/; \
