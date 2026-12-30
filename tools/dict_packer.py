@@ -475,56 +475,64 @@ def pack_dictionary(entries: List[TermEntry], output_path: str, compression_type
     # Sort index items lexicographically by key_bytes (matches C strcmp)
     index_items.sort(key=lambda item: item[0])
 
-    # Step 3: Build Two-Level Sparse Index (Dynamic stride so L1 anchors <= 80 KB)
+    # Step 3: Build Two-Level Sparse Index (entry stride so L1 anchors stay
+    # near max_anchors, but a page also ends early when it would pass the
+    # reader's byte limit: long keys cluster, so a fixed stride can produce
+    # an oversized page even when the average page fits, as the 2026.12.30
+    # Kotonohate pack did. The reader takes entry_count/page_bytes from each
+    # anchor, so variable-length pages need no format change.)
     max_anchors = 1400
     L1_PAGE_ENTRIES = max(64, (len(index_items) + max_anchors - 1) // max_anchors)
+    # Must match SAFIR_L2_PAGE_SIZE in include/safir_dict.h: the reader rejects larger pages.
+    MAX_L2_PAGE_BYTES = 32768
+    ENTRY_BYTES = 16  # struct "<IHHHHHH" below
     pages: List[Tuple[bytes, bytearray]] = [] # (headword_44, page_payload)
     l1_meta_list: List[Tuple[bytes, int, int]] = [] # (hw44, entry_count, global_idx)
 
-    for p_start in range(0, len(index_items), L1_PAGE_ENTRIES):
-        page_items = index_items[p_start : p_start + L1_PAGE_ENTRIES]
+    def flush_page(page_items, page_str_table, page_entries, p_start):
         first_term_bytes = page_items[0][0]
-        # Null-padded 44-byte anchor headword
         hw_slice = first_term_bytes[:43]
         hw44 = hw_slice + b'\0' * (44 - len(hw_slice))
-
-        page_str_table = bytearray()
-        page_str_offsets: Dict[bytes, int] = {}
-        page_entries = bytearray()
-
-        for item in page_items:
-            key_bytes, block_id, offset, gloss_len, pos_mask, pitch_mask, freq_rank = item
-            if key_bytes not in page_str_offsets:
-                off = len(page_str_table)
-                page_str_table.extend(key_bytes + b'\0')
-                page_str_offsets[key_bytes] = off
-            else:
-                off = page_str_offsets[key_bytes]
-
-            packed_e = struct.pack(
-                "<IHHHHHH",
-                off,
-                block_id,
-                offset,
-                gloss_len,
-                pos_mask,
-                pitch_mask,
-                freq_rank
-            )
-            page_entries.extend(packed_e)
-
         # SafirL2PageHeader: <HHI (entry_count, string_bytes, reserved) = 8 bytes
         page_hdr = struct.pack("<HHI", len(page_items), len(page_str_table), 0)
-        page_payload = page_hdr + page_entries + page_str_table
-        # Must match SAFIR_L2_PAGE_SIZE in include/safir_dict.h: the reader rejects larger pages.
-        MAX_L2_PAGE_BYTES = 32768
+        page_payload = page_hdr + bytes(page_entries) + bytes(page_str_table)
         if len(page_payload) > MAX_L2_PAGE_BYTES:
             raise SystemExit(
                 f"dict_packer: L2 page starting at entry {p_start} is {len(page_payload)} B, "
-                f"over the reader's {MAX_L2_PAGE_BYTES} B limit. Raise max_anchors "
-                f"(currently {max_anchors}) so pages get smaller.")
+                f"over the reader's {MAX_L2_PAGE_BYTES} B limit even after splitting.")
         pages.append((hw44, page_payload))
         l1_meta_list.append((hw44, len(page_items), p_start))
+
+    page_items = []
+    page_str_table = bytearray()
+    page_str_offsets: Dict[bytes, int] = {}
+    page_entries = bytearray()
+    page_start = 0
+    for idx, item in enumerate(index_items):
+        key_bytes = item[0]
+        # Payload if this item joins the current page: 8-byte header + 16 B
+        # entry + its key in the string table (unless already present).
+        add_bytes = ENTRY_BYTES + (0 if key_bytes in page_str_offsets else len(key_bytes) + 1)
+        if page_items and (len(page_items) >= L1_PAGE_ENTRIES
+                           or 8 + len(page_entries) + len(page_str_table) + add_bytes > MAX_L2_PAGE_BYTES):
+            flush_page(page_items, page_str_table, page_entries, page_start)
+            page_items = []
+            page_str_table = bytearray()
+            page_str_offsets = {}
+            page_entries = bytearray()
+            page_start = idx
+        _, block_id, offset, gloss_len, pos_mask, pitch_mask, freq_rank = item
+        if key_bytes not in page_str_offsets:
+            off = len(page_str_table)
+            page_str_table.extend(key_bytes + b'\0')
+            page_str_offsets[key_bytes] = off
+        else:
+            off = page_str_offsets[key_bytes]
+        page_entries.extend(struct.pack(
+            "<IHHHHHH", off, block_id, offset, gloss_len, pos_mask, pitch_mask, freq_rank))
+        page_items.append(item)
+    if page_items:
+        flush_page(page_items, page_str_table, page_entries, page_start)
 
     # Step 4: Calculate file layout offsets
     HEADER_SIZE = 64
