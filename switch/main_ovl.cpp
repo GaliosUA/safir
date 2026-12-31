@@ -1172,6 +1172,10 @@ static void scan_process(void) {
         s_prev_ocr_rect = rect;
         s_prev_ocr_scan = s_scan_no;
     }
+    if (recognized && !reuse) {
+        /* Join visual line wraps so dictionary lookup sees full words across newlines. */
+        safir_join_wrapped_lines(&ocr_res);
+    }
     unsigned nlines = recognized ? ocr_res.line_count : 0;
     const u64 dict_t0 = armGetSystemTick();
     const uint32_t pages0 = safir_dict_page_reads(&s_switch_dict);
@@ -1904,7 +1908,9 @@ static void anki_thread(void *) {
                                                 s_anki_job_sentence[0] ? s_anki_job_sentence : nullptr,
                                                 s_anki_job_pos, s_anki_job_cat, s_anki_job_freq, s_anki_job_freq,
                                                 s_anki_job_misc, (with_audio && s_anki_job_audio[0]) ? s_anki_job_audio : nullptr,
-                                                s_anki_job_pos_mask };
+                                                s_anki_job_pos_mask,
+                                                dict_source_label(s_dict_source),
+                                                (s_dict_source == DICT_KOTONOHATE_JA) ? "ja" : "en" };
                 return safir_anki_add_note_kiku_request2(&s_anki, &f, s_anki_req, sizeof(s_anki_req), create_deck) != 0;
             }
             return safir_anki_add_note_request2(&s_anki, s_anki_job_front, s_anki_job_back, s_anki_req,
