@@ -19,7 +19,8 @@ size_t safir_text_line_to_utf8(const SafirTextLine *line, char *out_buf, size_t 
  * Mutates `res` in place (may reduce line_count). This preserves per-char codepoints
  * and screen boxes, so lookup/segmentation can see words that were split across a
  * visual line break. Conservative: only joins when the boundary looks like a wrap
- * (no sentence-ending punctuation, spatially adjacent, and combined chars fit).
+ * (no sentence-ending punctuation, not a hiragana/katakana boundary, spatially
+ * adjacent, and combined chars fit).
  */
 void safir_join_wrapped_lines(SafirOcrResult *res);
 

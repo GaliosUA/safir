@@ -54,6 +54,31 @@ static bool is_sentence_terminal_cp(uint32_t cp) {
            cp == 0xFF0E /* ． */;
 }
 
+static bool is_hiragana_cp(uint32_t cp) {
+    return cp >= 0x3041 && cp <= 0x309F;
+}
+
+static bool is_katakana_cp(uint32_t cp) {
+    return (cp >= 0x30A1 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
+           (cp >= 0xFF66 && cp <= 0xFF9D);
+}
+
+/* Hiragana and katakana almost never split one word across a visual line
+ * break; such a boundary is usually a new word/term (e.g. "...である" /
+ * "シュバルツバース"). Reject joins in either direction. */
+static bool line_crosses_kana_script(const SafirTextLine *cur, const SafirTextLine *next) {
+    if (!cur || !next) return false;
+    int i = (int)cur->char_count - 1;
+    while (i >= 0 && is_space_cp(cur->chars[i].codepoint)) i--;
+    int j = 0;
+    while (j < (int)next->char_count && is_space_cp(next->chars[j].codepoint)) j++;
+    if (i < 0 || j >= (int)next->char_count) return false;
+    uint32_t tail = cur->chars[i].codepoint;
+    uint32_t head = next->chars[j].codepoint;
+    return (is_hiragana_cp(tail) && is_katakana_cp(head)) ||
+           (is_katakana_cp(tail) && is_hiragana_cp(head));
+}
+
 /* Last non-space char, skipping trailing closers so "です。」" counts as terminal. */
 static bool line_ends_sentence(const SafirTextLine *line) {
     if (!line || line->char_count == 0) return false;
@@ -140,6 +165,7 @@ static bool should_join_lines(const SafirTextLine *cur, const SafirTextLine *nex
     if (cur->char_count == 0 || next->char_count == 0) return false;
     if ((unsigned)cur->char_count + (unsigned)next->char_count > SAFIR_MAX_CHARS_PER_LINE) return false;
     if (line_ends_sentence(cur)) return false;
+    if (line_crosses_kana_script(cur, next)) return false;
     if (!lines_spatially_adjacent(cur, next, text_direction)) return false;
     return true;
 }
